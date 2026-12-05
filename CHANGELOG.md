@@ -8,6 +8,10 @@ This file lists the notable changes to monet in each release. The format follows
 
 - The handoff relay hook warns once when Claude Code compacts a session by itself below the relay threshold. The warning gives the numbers, names `.claude/handoff-relay.json`, and suggests a `window_tokens` value. Before, a `window_tokens` larger than the point where Claude Code compacts kept the relay silent, with no sign.
 
+### Changed
+
+- `/monet:pr` makes the HTML report only with `--html`. It no longer asks for the domain or the agent count: it derives the domain from the diff and uses 3 agents.
+
 ### Fixed
 
 - The handoff relay fires again in a session on a 1M model. The default `window_tokens` is now 334000 in place of 1000000, in the hook, in `monet-source context`, and in the config that the coordinator of `/monet:gang run` writes, so the 80% threshold is 267200 tokens. Before, the threshold was 800000 tokens, and Claude Code 2.1.334 and later compact a session near 400K tokens, so the relay never fired. A project whose `.claude/handoff-relay.json` holds `window_tokens` 1000000 must lower it, unless its auto-compact window is set to 1M.
