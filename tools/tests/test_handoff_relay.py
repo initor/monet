@@ -39,6 +39,13 @@ def tool_result(tool_id, text="ok"):
         {"type": "tool_result", "tool_use_id": tool_id, "content": text}]}})
 
 
+def compact_boundary(pre_tokens, trigger="auto", uuid="boundary-1"):
+    """The transcript line that Claude Code writes when it compacts a session."""
+    return json.dumps({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+                       "uuid": uuid, "timestamp": "2026-01-01T00:00:00.000Z",
+                       "compactMetadata": {"trigger": trigger, "preTokens": pre_tokens}})
+
+
 @unittest.skipUnless(NODE, "node is not on PATH")
 class HandoffRelay(unittest.TestCase):
     def setUp(self):
@@ -92,6 +99,17 @@ class HandoffRelay(unittest.TestCase):
         self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "PostToolUse")
         self.assertRegex(data["systemMessage"], r"^Context at [0-9.]+%: handing off to a new background session\.$")
         return data["hookSpecificOutput"]["additionalContext"]
+
+    def compacted(self, *boundaries, tokens=50_000):
+        """A transcript with these boundary lines, then a request that used `tokens`."""
+        lines = [*boundaries, assistant(tokens, "toolu_own"), tool_result("toolu_own")]
+        self.transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def warning(self, out):
+        """The systemMessage and the additionalContext of a stale window warning."""
+        data = json.loads(out)
+        self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        return data["systemMessage"], data["hookSpecificOutput"]["additionalContext"]
 
     def test_silent_without_config(self):
         self.transcript_at(900)
@@ -272,6 +290,122 @@ class HandoffRelay(unittest.TestCase):
             json.dumps({"window_tokens": 1000, "procedure": "go.md"}), encoding="utf-8")
         self.transcript_at(900)
         self.assertIn(str(other / "go.md"), self.notice(self.run_hook(env_project=other)))
+
+    def test_warns_when_an_auto_compaction_is_below_the_threshold(self):
+        self.config(window_tokens=1_000_000)
+        self.compacted(compact_boundary(367_200))
+        user, session = self.warning(self.run_hook())
+        path = self.project / ".claude" / "handoff-relay.json"
+        self.assertEqual(session, (
+            "HANDOFF RELAY WARNING: Claude Code compacted this session by itself at 367200 tokens. "
+            "That is 36.7% of window_tokens 1000000, below the relay threshold of 80%, "
+            f"so the relay cannot fire with this window. The config is {path}. "
+            "A window_tokens of 334000 puts the relay threshold 100000 tokens below that compaction point, "
+            "which leaves room for the handoff. Tell the user this now. Do not change the file yourself."))
+        self.assertEqual(user, (
+            "Handoff relay: Claude Code compacted this session by itself at 367200 tokens, "
+            "36.7% of window_tokens 1000000 and below the relay threshold of 80%. "
+            f"The relay cannot fire with this window. Suggested window_tokens: 334000, in {path}."))
+        state = self.read_state()
+        self.assertEqual((state["fired"], state["tokens"], state["warnedBoundary"]), (False, 50_000, "boundary-1"))
+
+    def test_warns_once_for_one_boundary(self):
+        # Each later state write keeps the warned boundary, also the writes at the threshold.
+        self.config(window_tokens=1_000_000)
+        self.compacted(compact_boundary(367_200))
+        self.warning(self.run_hook())
+        self.assertEqual(self.run_hook(), "")
+        self.assertEqual(self.run_hook(), "")
+        self.compacted(compact_boundary(367_200), tokens=850_000)
+        self.notice(self.run_hook())
+        self.assertEqual(self.run_hook(), "")
+        self.compacted(compact_boundary(367_200))
+        self.assertEqual(self.run_hook(), "")
+        self.assertEqual(self.read_state()["warnedBoundary"], "boundary-1")
+
+    def test_warns_again_for_a_later_boundary(self):
+        self.config(window_tokens=1_000_000)
+        self.compacted(compact_boundary(367_200))
+        self.warning(self.run_hook())
+        self.compacted(compact_boundary(367_200), compact_boundary(371_000, uuid="boundary-2"))
+        _, session = self.warning(self.run_hook())
+        self.assertIn("at 371000 tokens. That is 37.1% of window_tokens 1000000,", session)
+        self.assertEqual(self.read_state()["warnedBoundary"], "boundary-2")
+        self.assertEqual(self.run_hook(), "")
+
+    def test_manual_compaction_never_warns(self):
+        # The newest boundary decides: the user asked for this one.
+        self.config(window_tokens=1_000_000)
+        self.compacted(compact_boundary(367_200), compact_boundary(200_000, trigger="manual", uuid="boundary-2"))
+        self.assertEqual(self.run_hook(), "")
+        self.assertNotIn("warnedBoundary", self.read_state())
+
+    def test_compaction_at_or_above_the_threshold_never_warns(self):
+        self.config(window_tokens=1_000_000)
+        for pre_tokens in (800_000, 930_000):
+            with self.subTest(pre_tokens=pre_tokens):
+                self.compacted(compact_boundary(pre_tokens))
+                self.assertEqual(self.run_hook(), "")
+                self.assertNotIn("warnedBoundary", self.read_state())
+
+    def test_muted_session_gets_no_compaction_warning(self):
+        self.config(window_tokens=1_000_000)
+        self.compacted(compact_boundary(367_200))
+        self.state_file().write_text(json.dumps({"muted": True}), encoding="utf-8")
+        self.assertEqual(self.run_hook(), "")
+        self.assertEqual(self.read_state(), {"muted": True})
+
+    def test_relay_notice_wins_over_the_compaction_warning(self):
+        self.config(window_tokens=1_000_000)
+        self.compacted(compact_boundary(367_200), tokens=800_000)
+        text = self.notice(self.run_hook())
+        self.assertTrue(text.startswith("HANDOFF RELAY: this session's context is at 80% of 1000000 tokens "
+                                        "(relay threshold 80%)."), text)
+        state = self.read_state()
+        self.assertTrue(state["fired"])
+        self.assertNotIn("warnedBoundary", state)
+        # The warning waits for a call below the threshold.
+        self.compacted(compact_boundary(367_200))
+        _, session = self.warning(self.run_hook())
+        self.assertTrue(session.startswith("HANDOFF RELAY WARNING: "), session)
+
+    def test_gives_no_value_when_it_would_be_under_50000(self):
+        self.config(window_tokens=1_000_000)
+        path = self.project / ".claude" / "handoff-relay.json"
+        for pre_tokens, value in ((139_999, None), (140_000, 50_000)):
+            with self.subTest(pre_tokens=pre_tokens):
+                self.compacted(compact_boundary(pre_tokens, uuid=f"boundary-{pre_tokens}"), tokens=20_000)
+                user, session = self.warning(self.run_hook())
+                self.assertIn(f"at {pre_tokens} tokens. That is 14% of window_tokens 1000000,", session)
+                if value:
+                    self.assertIn(f"A window_tokens of {value} puts", session)
+                    self.assertTrue(user.endswith(f"Suggested window_tokens: {value}, in {path}."), user)
+                else:
+                    self.assertTrue(session.endswith(f"The config is {path}. Tell the user this now. "
+                                                     "Do not change the file yourself."), session)
+                    self.assertTrue(user.endswith("The relay cannot fire with this window. "
+                                                  f"See window_tokens in {path}."), user)
+
+    def test_sees_a_boundary_that_is_newer_than_the_newest_usage(self):
+        self.config(window_tokens=1_000_000)
+        lines = [assistant(50_000, "toolu_own"), tool_result("toolu_own"),
+                 compact_boundary(300_000, uuid="boundary-0"), compact_boundary(367_200)]
+        self.transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _, session = self.warning(self.run_hook())
+        self.assertIn("at 367200 tokens.", session)
+        self.assertEqual(self.read_state()["warnedBoundary"], "boundary-1")
+
+    def test_ignores_text_that_only_mentions_a_boundary(self):
+        # A tool result can quote the words, and a subagent line is not the session's own.
+        self.config(window_tokens=1_000_000)
+        sidechain = json.loads(compact_boundary(367_200))
+        sidechain["isSidechain"] = True
+        other_type = dict(json.loads(compact_boundary(367_200)), type="progress")
+        lines = [json.dumps(sidechain), json.dumps(other_type), assistant(50_000, "toolu_own"),
+                 tool_result("toolu_own", compact_boundary(367_200)), "compact_boundary not json"]
+        self.transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertEqual(self.run_hook(), "")
+        self.assertNotIn("warnedBoundary", self.read_state())
 
 
 class HookManifest(unittest.TestCase):
