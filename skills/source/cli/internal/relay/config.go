@@ -26,9 +26,12 @@ func ConfigPath(folder string) string {
 
 // ReadConfig reads the config of folder loosely. A number counts only when it
 // is a JSON number above 0, and the procedure resolves against folder. A
-// missing file gives the defaults and found false.
+// missing file gives the defaults and found false. The defaults are the ones
+// of hooks/handoff-relay.js. The window is not the context window of the
+// model: it keeps the threshold below the point where Claude Code compacts
+// the session by itself.
 func ReadConfig(folder string) (cfg Config, found bool, err error) {
-	cfg = Config{80, 1000000, filepath.Join(folder, ".planning", "handoff-relay.md")}
+	cfg = Config{80, 334000, filepath.Join(folder, ".planning", "handoff-relay.md")}
 	p := ConfigPath(folder)
 	data, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {

@@ -51,7 +51,7 @@ func treeBytes(t *testing.T, dir string) map[string]string {
 // prints the percent, the window, the threshold, and ok or relay, with exit 0
 // either way. It writes nothing in the run.
 func TestContextDecides(t *testing.T) {
-	const w = " of 1000000 tokens, threshold 80%, "
+	const w = " of 334000 tokens, threshold 80%, "
 	for _, tc := range []struct {
 		role   string
 		tokens int
@@ -59,15 +59,15 @@ func TestContextDecides(t *testing.T) {
 		want   string
 	}{
 		{"brain", 1, false, "context 0%" + w + "ok"},
-		{"brain", 799400, false, "context 79.9%" + w + "ok"},
-		{"brain", 800000, false, "context 80%" + w + "relay"},
-		{"brain", 850000, false, "context 85%" + w + "relay"},
-		{"brain", 1000000, false, "context 100%" + w + "relay"},
+		{"brain", 267000, false, "context 79.9%" + w + "ok"},
+		{"brain", 267200, false, "context 80%" + w + "relay"},
+		{"brain", 283900, false, "context 85%" + w + "relay"},
+		{"brain", 334000, false, "context 100%" + w + "relay"},
 		{"dev", 100000, false, "context 50% of 200000 tokens, threshold 50%, relay"},
 		{"dev", 99999, false, "context 50% of 200000 tokens, threshold 50%, relay"},
 		{"dev", 99899, false, "context 49.9% of 200000 tokens, threshold 50%, ok"},
 		// --transcript wins over the transcript of the session.
-		{"brain", 123456, true, "context 12.3%" + w + "ok"},
+		{"brain", 123456, true, "context 37%" + w + "ok"},
 	} {
 		t.Run(fmt.Sprintf("%s %d", tc.role, tc.tokens), func(t *testing.T) {
 			run, _, config := contextRun(t)
