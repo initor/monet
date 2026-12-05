@@ -1,20 +1,24 @@
 #!/usr/bin/env node
-// Handoff relay: a PostToolUse hook that monet ships for projects that opt in.
-// When a session's context reaches a threshold, the hook tells the session to
+// Handoff relay: a PostToolUse hook that monet ships. It acts only for a
+// session that opts in, by a per-session config or by a project config. When
+// the session's context reaches a threshold, the hook tells the session to
 // hand its work to a new background session, by the procedure that the
-// project names.
+// opted-in config names.
 //
 // Opt-in, in one of two places. A config in either place has the keys
 // threshold_pct, window_tokens, and procedure.
 //
 // Per session: <state dir>/monet-relay-<session_id>.config.json (the state dir
-// is CLAUDE_RELAY_STATE_DIR, else /tmp) arms the relay for that one session, in
-// any folder, with no project file and no project dir. Its procedure is required and must be an absolute path. For example
+// is CLAUDE_RELAY_STATE_DIR, else /tmp) arms the relay for that one session,
+// in any folder, with no project file and no project dir. Its procedure is
+// required and must be an absolute path. For example
 //   { "threshold_pct": 80, "window_tokens": 334000,
 //     "procedure": "/abs/path/relay.md" }
-// When this file exists, it decides alone: the hook does not read the project
-// file, and a broken session config (invalid JSON, a missing or relative
-// procedure) keeps the hook silent. The notice says "for this session".
+// The hook reads it only when it is a regular file that the user owns, never a
+// link or another user's file. When this file exists, it decides alone: the
+// hook does not read the project file, and a broken or refused session config
+// (invalid JSON, a missing or relative procedure) keeps the hook silent. The
+// notice says "for this session".
 //
 // Per project: <project>/.claude/handoff-relay.json, where the project is
 // CLAUDE_PROJECT_DIR, else the cwd of the hook input, for example
@@ -131,6 +135,21 @@ function staleWindowOutput(boundary, windowTokens, threshold, configFile) {
   };
 }
 
+// sessionConfigStatus is 'absent' when nothing is at the path, 'own' when it is
+// a regular file (not a link) that this user owns, else 'refused'. The state
+// dir can be a shared /tmp, where another user can create a file of any name,
+// and this file decides what the session is told to do.
+function sessionConfigStatus(file) {
+  let st;
+  try {
+    st = fs.lstatSync(file);
+  } catch (e) {
+    return e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'absent' : 'refused';
+  }
+  const ownedByUser = typeof process.getuid !== 'function' || st.uid === process.getuid();
+  return st.isFile() && ownedByUser ? 'own' : 'refused';
+}
+
 // writeState replaces the state file with one rename, so that a parallel
 // call never reads a half-written file.
 function writeState(statePath, state) {
@@ -162,7 +181,11 @@ process.stdin.on('end', () => {
     // The session config decides alone when it exists: a broken one ends the
     // hook and never falls back to the project config.
     const sessionConfigPath = path.join(stateDir, `monet-relay-${sessionId}.config.json`);
-    const forSession = fs.existsSync(sessionConfigPath);
+    const sessionConfig = sessionConfigStatus(sessionConfigPath);
+    if (sessionConfig === 'refused') {
+      process.exit(0);
+    }
+    const forSession = sessionConfig === 'own';
     const projectDir = forSession ? '' : process.env.CLAUDE_PROJECT_DIR || data.cwd || '';
     const configPath = forSession ? sessionConfigPath : path.join(projectDir, '.claude', 'handoff-relay.json');
     if (!forSession && (!projectDir || !fs.existsSync(configPath))) {

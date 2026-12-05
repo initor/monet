@@ -172,7 +172,16 @@ class HandoffRelay(unittest.TestCase):
         self.transcript_at(800)
         text = self.notice(self.run_hook())
         self.assertIn(f"follow {self.tmp / 'pr' / 'relay.md'} step by step.", text)
+        self.assertIn("The user chose an automatic handoff for this session.", text)
         self.assertNotIn(".planning/relay.md", text)
+
+    def test_session_config_threshold_is_read(self):
+        self.transcript_at(600)
+        self.session_config(session="s2")  # the control: the default threshold of 80 does not fire at 60
+        self.assertEqual(self.run_hook(session="s2"), "")
+        self.session_config(threshold_pct=50)
+        text = self.notice(self.run_hook())
+        self.assertIn("at 60% of 1000 tokens (relay threshold 50%).", text)
 
     def test_session_config_needs_no_project_dir(self):
         self.session_config()
@@ -201,6 +210,18 @@ class HandoffRelay(unittest.TestCase):
                 write()
                 self.assertEqual(self.run_hook(), "")
                 self.assertFalse(self.state_file().exists())
+
+    def test_session_config_symlink_is_refused(self):
+        # Only the user's own regular file counts, so a link to a valid config never arms the relay
+        # and never falls back to the project procedure.
+        self.config()
+        self.transcript_at(900)
+        target = self.tmp / "elsewhere.json"
+        target.write_text(json.dumps({"window_tokens": 1000, "procedure": str(self.tmp / "pr" / "relay.md")}),
+                          encoding="utf-8")
+        self.session_config_file().symlink_to(target)
+        self.assertEqual(self.run_hook(), "")
+        self.assertFalse(self.state_file().exists())
 
     def test_reminds_every_fifteenth_call(self):
         self.config()
