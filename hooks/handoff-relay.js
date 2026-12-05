@@ -29,14 +29,36 @@
 // with "muted": true keeps the hook silent for that session, for example once
 // the session has handed off. The file name differs from the one of older
 // copies of this hook, so that two copies never share one state.
+//
+// Stale window check: Claude Code writes a compact_boundary line into the
+// transcript when it compacts a session. When the newest one in the tail was
+// automatic and came below the threshold share of window_tokens, the relay
+// cannot fire with this window. The hook then says so, once for each such
+// boundary, and suggests a window that puts the threshold HANDOFF_ROOM tokens
+// below that compaction point. A compaction that the user asked for, or one at
+// or above the threshold, gives no warning.
 
 const fs = require('fs');
 const path = require('path');
 
 const REMIND_CALLS = 15;
 const TAIL_STEPS = [2, 8, 32].map(mb => mb * 1024 * 1024);
+const HANDOFF_ROOM = 100000; // tokens between the threshold and a compaction
+const MIN_SUGGESTED_WINDOW = 50000;
 
-function lastUsage(transcriptPath) {
+// boundaryOf returns { id, trigger, preTokens } for the session's own
+// compact_boundary entry, else null.
+function boundaryOf(e) {
+  const m = e && e.type === 'system' && e.subtype === 'compact_boundary' && !e.isSidechain && e.compactMetadata;
+  const preTokens = m ? Number(m.preTokens) : NaN;
+  if (!(preTokens > 0)) return null;
+  return { id: String(e.uuid || e.timestamp || `pre-${preTokens}`), trigger: m.trigger, preTokens };
+}
+
+// readTail returns the newest main-chain usage in the tail of the transcript,
+// and the newest compact_boundary in the buffer that held that usage. It
+// never reads further back for a boundary.
+function readTail(transcriptPath) {
   const fd = fs.openSync(transcriptPath, 'r');
   try {
     const size = fs.fstatSync(fd).size;
@@ -46,21 +68,53 @@ function lastUsage(transcriptPath) {
       fs.readSync(fd, buf, 0, len, size - len);
       const lines = buf.toString('utf8').split('\n');
       if (len < size) lines.shift(); // the first line may be cut
-      for (let i = lines.length - 1; i >= 0; i--) {
+      let tokens = null;
+      let boundary = null;
+      for (let i = lines.length - 1; i >= 0 && !(tokens !== null && boundary); i--) {
         if (!lines[i]) continue;
+        // Behind the newest usage, parse only a line that can be a boundary.
+        if (tokens !== null && !lines[i].includes('compact_boundary')) continue;
         let e;
         try { e = JSON.parse(lines[i]); } catch (err) { continue; }
-        const u = e && e.type === 'assistant' && !e.isSidechain && e.message && e.message.usage;
+        if (!boundary) boundary = boundaryOf(e);
+        const u = tokens === null && e && e.type === 'assistant' && !e.isSidechain && e.message && e.message.usage;
         if (u) {
-          return (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+          tokens = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
         }
       }
+      if (tokens !== null) return { tokens, boundary };
       if (len === size) break;
     }
   } finally {
     fs.closeSync(fd);
   }
-  return null;
+  return { tokens: null, boundary: null };
+}
+
+// staleWindowOutput is the hook output for an automatic compaction that came
+// below the relay threshold: the numbers, the config file, and a window that
+// would let the relay fire, unless that window is under MIN_SUGGESTED_WINDOW.
+function staleWindowOutput(boundary, windowTokens, threshold, configFile) {
+  const at = boundary.preTokens;
+  const share = Math.round((at / windowTokens) * 1000) / 10;
+  const suggested = Math.floor(((at - HANDOFF_ROOM) * 100 / threshold) / 1000) * 1000;
+  const hasValue = suggested >= MIN_SUGGESTED_WINDOW;
+  const message = `HANDOFF RELAY WARNING: Claude Code compacted this session by itself at ${at} tokens. ` +
+    `That is ${share}% of window_tokens ${windowTokens}, below the relay threshold of ${threshold}%, ` +
+    `so the relay cannot fire with this window. The config is ${configFile}. ` +
+    (hasValue ? `A window_tokens of ${suggested} puts the relay threshold ${HANDOFF_ROOM} tokens below ` +
+      'that compaction point, which leaves room for the handoff. ' : '') +
+    'Tell the user this now. Do not change the file yourself.';
+  return {
+    systemMessage: `Handoff relay: Claude Code compacted this session by itself at ${at} tokens, ` +
+      `${share}% of window_tokens ${windowTokens} and below the relay threshold of ${threshold}%. ` +
+      'The relay cannot fire with this window. ' +
+      (hasValue ? `Suggested window_tokens: ${suggested}, in ${configFile}.` : `See window_tokens in ${configFile}.`),
+    hookSpecificOutput: {
+      hookEventName: 'PostToolUse',
+      additionalContext: message
+    }
+  };
 }
 
 // writeState replaces the state file with one rename, so that a parallel
@@ -105,18 +159,28 @@ process.stdin.on('end', () => {
       process.exit(0);
     }
 
-    const tokens = lastUsage(data.transcript_path);
+    const { tokens, boundary } = readTail(data.transcript_path);
     if (tokens === null) {
       process.exit(0);
     }
     const pct = Math.round((tokens / windowTokens) * 1000) / 10;
     const mode = typeof data.permission_mode === 'string' && data.permission_mode ? data.permission_mode : state.permissionMode;
-    const reading = { pct, tokens, at: new Date().toISOString(), permissionMode: mode };
+    // Each write replaces the whole state, so each one carries warnedBoundary.
+    const reading = { pct, tokens, at: new Date().toISOString(), permissionMode: mode,
+      warnedBoundary: state.warnedBoundary };
 
     if (pct < threshold) {
       // Below the threshold (again, after a compaction): stay armed.
+      const stale = boundary && boundary.trigger === 'auto' && boundary.id !== state.warnedBoundary &&
+        (boundary.preTokens / windowTokens) * 100 < threshold;
+      if (stale) reading.warnedBoundary = boundary.id;
       writeState(statePath, { fired: false, callsSinceFire: 0, ...reading });
-      process.exit(0);
+      if (!stale) {
+        process.exit(0);
+      }
+      process.stdout.write(JSON.stringify(
+        staleWindowOutput(boundary, windowTokens, threshold, path.resolve(configPath))));
+      return;
     }
     const calls = (Number(state.callsSinceFire) || 0) + 1;
     if (state.fired && calls < REMIND_CALLS) {

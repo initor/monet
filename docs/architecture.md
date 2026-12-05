@@ -47,6 +47,8 @@ The plugin ships one output style, `monet:ste-lite`. The file `output-styles/ste
 
 The plugin ships one hook. `hooks/hooks.json` runs `hooks/handoff-relay.js` after each tool use, through the `hooks/run-node.sh` shim that finds `node`. The hook acts only in a project that has `.claude/handoff-relay.json`. When the context of the session reaches the threshold in that file, the hook tells the session to follow the procedure that the file names. `/monet:gang run` writes that file, so that its coordinator hands the run to a new background session. `/monet:source` writes that file in the folder of its Brain session and in `<run>/dev`, so that each session of a run relays itself.
 
+The hook also checks that the relay can fire. When Claude Code compacts the session by itself below the threshold, the `window_tokens` value in that file is too large, and the relay stays silent. The hook then warns once for that compaction, and suggests a smaller value.
+
 ## userConfig
 
 `.claude-plugin/plugin.json` declares two string values:
