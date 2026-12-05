@@ -8,6 +8,7 @@ when node is not on PATH, so `make check` still needs only python3.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOOKS = ROOT / "hooks"
 SCRIPT = HOOKS / "handoff-relay.js"
 SHIM = HOOKS / "run-node.sh"
+GO_READER = ROOT / "skills" / "source" / "cli" / "internal" / "relay" / "config.go"
 NODE = shutil.which("node")
 COMMAND = '"${CLAUDE_PLUGIN_ROOT}/hooks/run-node.sh" "${CLAUDE_PLUGIN_ROOT}/hooks/handoff-relay.js"'
 
@@ -236,10 +238,26 @@ class HandoffRelay(unittest.TestCase):
 
     def test_defaults(self):
         (self.project / ".claude" / "handoff-relay.json").write_text("{}", encoding="utf-8")
-        self.transcript_at(800_000)
+        self.transcript_at(267_200)
         text = self.notice(self.run_hook())
-        self.assertIn("at 80% of 1000000 tokens (relay threshold 80%).", text)
+        self.assertIn("at 80% of 334000 tokens (relay threshold 80%).", text)
         self.assertIn(str(self.project / ".planning" / "handoff-relay.md"), text)
+
+    def test_default_window_fires_below_the_auto_compact_point(self):
+        # A config with no window_tokens, as monet-source writes it. Claude Code compacts a
+        # session near 400000 tokens, so the default must fire well before that reading.
+        (self.project / ".claude" / "handoff-relay.json").write_text(
+            json.dumps({"procedure": "go.md"}), encoding="utf-8")
+        self.transcript_at(266_000)
+        self.assertEqual(self.run_hook(), "")
+        state = self.read_state()
+        self.assertEqual((state["fired"], state["pct"], state["tokens"]), (False, 79.6, 266_000))
+        self.transcript_at(267_200)
+        text = self.notice(self.run_hook())
+        self.assertTrue(text.startswith("HANDOFF RELAY: this session's context is at 80% of 334000 tokens "
+                                        "(relay threshold 80%)."), text)
+        state = self.read_state()
+        self.assertEqual((state["fired"], state["pct"], state["tokens"]), (True, 80, 267_200))
 
     def test_absolute_procedure_path_stays_absolute(self):
         procedure = self.tmp / "elsewhere" / "relay.md"
@@ -270,6 +288,14 @@ class HookManifest(unittest.TestCase):
     def test_scripts_exist_and_the_shim_is_executable(self):
         self.assertTrue(SCRIPT.is_file())
         self.assertTrue(os.access(SHIM, os.X_OK), "hooks/run-node.sh must be executable")
+
+    def test_default_window_matches_the_go_reader(self):
+        # monet-source context decides with its own copy of the default, so the two must agree.
+        hook = re.search(r"Number\(config\.window_tokens\) \|\| (\d+);", SCRIPT.read_text(encoding="utf-8"))
+        reader = re.search(r"cfg = Config\{80, (\d+), ", GO_READER.read_text(encoding="utf-8"))
+        self.assertIsNotNone(hook, "the default window of hooks/handoff-relay.js")
+        self.assertIsNotNone(reader, f"the default window of {GO_READER.relative_to(ROOT)}")
+        self.assertEqual((hook.group(1), reader.group(1)), ("334000", "334000"))
 
     def test_shim_runs_the_node_on_path(self):
         with tempfile.TemporaryDirectory() as tmp:

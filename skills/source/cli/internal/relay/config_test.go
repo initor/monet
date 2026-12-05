@@ -30,7 +30,7 @@ func TestReadConfigNumbers(t *testing.T) {
 				body = `{"` + key + `": ` + v + `}`
 			}
 			putConfig(t, dir, body)
-			want := map[string]float64{"threshold_pct": 80, "window_tokens": 1000000}
+			want := map[string]float64{"threshold_pct": 80, "window_tokens": 334000}
 			var x any
 			if json.Unmarshal([]byte(v), &x) == nil {
 				if f, ok := x.(float64); ok && f > 0 {
@@ -63,7 +63,7 @@ func TestReadConfigProcedure(t *testing.T) {
 		}
 	}
 	empty := t.TempDir()
-	if cfg, found, err := ReadConfig(empty); err != nil || found || cfg != (Config{80, 1000000, empty + "/.planning/handoff-relay.md"}) {
+	if cfg, found, err := ReadConfig(empty); err != nil || found || cfg != (Config{80, 334000, empty + "/.planning/handoff-relay.md"}) {
 		t.Errorf("no file: %+v, found %v, err %v", cfg, found, err)
 	}
 	for _, body := range []string{"{", "[]", "5"} {
@@ -83,7 +83,7 @@ func TestWriteConfigRoundTrip(t *testing.T) {
 	if b, err := os.ReadFile(ConfigPath(dir)); err != nil || string(b) != "{\n  \"procedure\": \"/r/relay/brain.md\"\n}\n" {
 		t.Errorf("file = %q, err %v", b, err)
 	}
-	if cfg, found, err := ReadConfig(dir); err != nil || !found || cfg != (Config{80, 1000000, "/r/relay/brain.md"}) {
+	if cfg, found, err := ReadConfig(dir); err != nil || !found || cfg != (Config{80, 334000, "/r/relay/brain.md"}) {
 		t.Errorf("read back: %+v, found %v, err %v", cfg, found, err)
 	}
 }

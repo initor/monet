@@ -5,9 +5,15 @@
 // project names.
 //
 // Opt-in: <project>/.claude/handoff-relay.json, for example
-//   { "threshold_pct": 80, "window_tokens": 1000000,
+//   { "threshold_pct": 80, "window_tokens": 334000,
 //     "procedure": ".planning/handoff-relay.md" }
 // /monet:gang run writes this file for its coordinator.
+//
+// window_tokens is the size that the relay counts against, not the context
+// window of the model. The threshold must lie below the point where Claude
+// Code compacts the session by itself: near 400K tokens on most current 1M
+// models since Claude Code 2.1.334, and /autocompact changes that point.
+// 1000000 is right only when the user set the auto-compact window to 1M.
 //
 // Usage is the input side of the newest main-chain request in the session's
 // transcript (transcript_path): input + cache-write + cache-read tokens. A
@@ -88,7 +94,7 @@ process.stdin.on('end', () => {
     }
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     const threshold = Number(config.threshold_pct) || 80;
-    const windowTokens = Number(config.window_tokens) || 1000000;
+    const windowTokens = Number(config.window_tokens) || 334000;
     const procedure = config.procedure || '.planning/handoff-relay.md';
 
     const stateDir = process.env.CLAUDE_RELAY_STATE_DIR || '/tmp';
