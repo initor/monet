@@ -121,6 +121,7 @@ Uninstall keeps your data dir. Your personas stay there until you remove them.
 - [Architecture](docs/architecture.md): how the skills, the agent, the output style, and the data dir fit together.
 - [Gang design](docs/design/gang.md): how the gang skill runs a plan with a fleet of agents.
 - [Source design](docs/design/source.md): how the source skill runs a long job with an outside review panel.
+- [PR review design](docs/design/pr.md): how the pr skill posts a review and follows the PR to approval.
 - [Roadmap and handoff design](docs/design/roadmap-handoff.md): the roadmap and handoff skills.
 - [Contributing](CONTRIBUTING.md): the rules for a pull request.
 - [Changelog](CHANGELOG.md): what each release changed.
