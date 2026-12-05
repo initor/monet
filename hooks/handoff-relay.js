@@ -4,10 +4,24 @@
 // hand its work to a new background session, by the procedure that the
 // project names.
 //
-// Opt-in: <project>/.claude/handoff-relay.json, for example
+// Opt-in, in one of two places. A config in either place has the keys
+// threshold_pct, window_tokens, and procedure.
+//
+// Per session: <state dir>/monet-relay-<session_id>.config.json (the state dir
+// is CLAUDE_RELAY_STATE_DIR, else /tmp) arms the relay for that one session, in
+// any folder, with no project file and no project dir. Its procedure is required and must be an absolute path. For example
+//   { "threshold_pct": 80, "window_tokens": 334000,
+//     "procedure": "/abs/path/relay.md" }
+// When this file exists, it decides alone: the hook does not read the project
+// file, and a broken session config (invalid JSON, a missing or relative
+// procedure) keeps the hook silent. The notice says "for this session".
+//
+// Per project: <project>/.claude/handoff-relay.json, where the project is
+// CLAUDE_PROJECT_DIR, else the cwd of the hook input, for example
 //   { "threshold_pct": 80, "window_tokens": 334000,
 //     "procedure": ".planning/handoff-relay.md" }
-// /monet:gang run writes this file for its coordinator.
+// /monet:gang run writes this file for its coordinator. A relative procedure
+// is relative to the project. The notice says "for this project".
 //
 // window_tokens is the size that the relay counts against, not the context
 // window of the model. The threshold must lie below the point where Claude
@@ -138,21 +152,30 @@ process.stdin.on('end', () => {
       process.exit(0);
     }
 
-    const projectDir = process.env.CLAUDE_PROJECT_DIR || data.cwd || '';
-    const configPath = path.join(projectDir, '.claude', 'handoff-relay.json');
-    if (!projectDir || !fs.existsSync(configPath)) {
-      process.exit(0);
-    }
     if (typeof data.agent_id === 'string' && data.agent_id) {
       process.exit(0); // a tool use of a subagent or a workflow agent
+    }
+
+    const stateDir = process.env.CLAUDE_RELAY_STATE_DIR || '/tmp';
+    const statePath = path.join(stateDir, `monet-relay-${sessionId}.json`);
+
+    // The session config decides alone when it exists: a broken one ends the
+    // hook and never falls back to the project config.
+    const sessionConfigPath = path.join(stateDir, `monet-relay-${sessionId}.config.json`);
+    const forSession = fs.existsSync(sessionConfigPath);
+    const projectDir = forSession ? '' : process.env.CLAUDE_PROJECT_DIR || data.cwd || '';
+    const configPath = forSession ? sessionConfigPath : path.join(projectDir, '.claude', 'handoff-relay.json');
+    if (!forSession && (!projectDir || !fs.existsSync(configPath))) {
+      process.exit(0);
     }
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     const threshold = Number(config.threshold_pct) || 80;
     const windowTokens = Number(config.window_tokens) || 334000;
+    if (forSession && (typeof config.procedure !== 'string' || !path.isAbsolute(config.procedure))) {
+      process.exit(0); // the session config needs an absolute procedure
+    }
     const procedure = config.procedure || '.planning/handoff-relay.md';
 
-    const stateDir = process.env.CLAUDE_RELAY_STATE_DIR || '/tmp';
-    const statePath = path.join(stateDir, `monet-relay-${sessionId}.json`);
     let state = {};
     try { state = JSON.parse(fs.readFileSync(statePath, 'utf8')) || {}; } catch (e) { state = {}; }
     if (state.muted) {
@@ -192,7 +215,7 @@ process.stdin.on('end', () => {
 
     const message = `HANDOFF RELAY${reminder ? ' (reminder)' : ''}: this session's context is at ${pct}% ` +
       `of ${windowTokens} tokens (relay threshold ${threshold}%). The user chose an automatic handoff ` +
-      'for this project. Finish the step in progress and start no new work. Then follow ' +
+      `for this ${forSession ? 'session' : 'project'}. Finish the step in progress and start no new work. Then follow ` +
       `${path.resolve(projectDir, procedure)} step by step. It hands the work to a new background ` +
       'session and ends the work in this one.';
 
