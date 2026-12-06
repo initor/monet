@@ -9,14 +9,20 @@
 //                   [--domain <t>] [--skill-dir <path>]
 //   node pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]
 //   node pr.mjs decide --dir <d> --text-file <file> [--thread <id>]
+//   node pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]
+//   node pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]
 //
 // The state is <d>/state.json (version 1). Each write is a rename of a temp file
 // in the same dir. init reads the login of this account and the author of the
 // PR with gh, and makes this session the driver. MONET_PR_NOW (an ISO time)
 // replaces the system clock, and CLAUDE_CODE_SESSION_ID names this session.
+// post is the only verb that writes to GitHub.
 //
 // Exit codes: 0 done. 2 usage error or a missing input (also: no session id).
-// 3 any other failure.
+// 3 any other failure. 4 this session is not the driver. 5 gh acts as another
+// account than `me`. 6 the PR moved (prints `moved <state> <head>`). 7 a guard
+// refused (prints `refused: <reason>`). 8 GitHub rejected the post (prints the
+// response body), and nothing was recorded as posted.
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -30,6 +36,8 @@ const USAGE = [
   '       pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>] [--domain <t>] [--skill-dir <path>]',
   '       pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]',
   '       pr.mjs decide --dir <d> --text-file <file> [--thread <id>]',
+  '       pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]',
+  '       pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]',
 ].join('\n');
 const PR_URL = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
 const STATUSES = ['reviewing', 'watching', 'waiting-owner', 'approved', 'done'];
@@ -45,11 +53,24 @@ const FLAGS = {
   set: { values: ['dir', 'status', 'reason', 'sampled', 'domain', 'skill-dir'], switches: [] },
   'thread set': { values: ['dir', 'thread', 'status', 'seen'], switches: [] },
   decide: { values: ['dir', 'text-file', 'thread'], switches: [] },
+  ready: { values: ['dir', 'delta-blockers'], switches: ['delta-sampled'] },
+  post: { values: ['dir', 'payload', 'delta-blockers'], switches: ['delta-sampled', 'confirmed'] },
 };
+const VIEW_FIELDS = 'state,isDraft,headRefOid,author';
+const EVENTS = ['APPROVE', 'COMMENT'];
+// SEVERITIES are the severity words that SKILL.md gives a draft comment.
+const SEVERITIES = ['blocker', 'suggestion', 'nit'];
+// SKEW_MS is how far GitHub's clock may lag ours when a crashed round looks for its review.
+const SKEW_MS = 5 * 60 * 1000;
+// REVIEW_STATES maps each event that post sends to the state GitHub gives the review.
+const REVIEW_STATES = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' };
 
 function usageError(message) {
   return new RelayError(2, message ? `pr: ${message}` : USAGE);
 }
+
+// Outcome is a stop whose message is the answer on stdout (exit 6, 7, 8).
+class Outcome extends RelayError {}
 
 // parseArgs returns the verb and its flags. A switch is true, and a value flag
 // is the next argument, whatever it holds.
@@ -111,6 +132,44 @@ function gh(args) {
     const why = (e.stderr && String(e.stderr).trim()) || e.message;
     throw new RelayError(3, `pr: gh ${args.join(' ')} failed: ${why}`);
   }
+}
+
+// ghRun runs gh and returns its exit code and output, without throwing.
+function ghRun(args) {
+  try {
+    const stdout = execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 });
+    return { code: 0, stdout, stderr: '' };
+  } catch (e) {
+    return { code: typeof e.status === 'number' ? e.status : 1, stdout: String(e.stdout || ''), stderr: String(e.stderr || e.message) };
+  }
+}
+
+// parsePages parses the output of `gh api --paginate`: one JSON array, or
+// several arrays back to back, one per page. It returns one flat array.
+function parsePages(text, what) {
+  const items = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') inString = true;
+    else if (ch === '[' || ch === '{') {
+      if (depth++ === 0) start = i;
+    } else if (ch === ']' || ch === '}') {
+      if (--depth === 0) {
+        let page;
+        try { page = JSON.parse(text.slice(start, i + 1)); } catch (e) { page = null; }
+        if (!Array.isArray(page)) throw new RelayError(3, `pr: gh returned no list of ${what}`);
+        items.push(...page);
+      }
+    } else if (depth === 0 && !/\s/.test(ch)) throw new RelayError(3, `pr: gh returned no list of ${what}`);
+  }
+  if (depth !== 0) throw new RelayError(3, `pr: gh returned no list of ${what}`);
+  return items;
 }
 
 function stateFile(dir) {
@@ -265,6 +324,191 @@ function cmdDecide(flags) {
   return '';
 }
 
+// viewPr reads the live state, draft flag, head, and author of the PR.
+function viewPr(state) {
+  const { owner, repo, number } = state.pr;
+  const text = gh(['pr', 'view', String(number), '--repo', `${owner}/${repo}`, '--json', VIEW_FIELDS]);
+  let view;
+  try { view = JSON.parse(text); } catch (e) { view = null; }
+  if (!view || typeof view.state !== 'string' || typeof view.headRefOid !== 'string') {
+    throw new RelayError(3, `pr: gh returned no PR view for ${owner}/${repo}#${number}`);
+  }
+  return view;
+}
+
+// holdReasons lists each reason that holds approval, in a fixed order. An
+// empty list means the review may approve.
+function holdReasons(state, view, flags) {
+  const deltaBlockers = flags['delta-blockers'] === undefined ? 0 : intFlag(flags, 'delta-blockers', 0);
+  const reasons = [];
+  if (state.sampled) reasons.push('diff sampled');
+  if (flags['delta-sampled']) reasons.push('delta sampled');
+  if (deltaBlockers > 0) reasons.push(`delta blockers ${deltaBlockers}`);
+  if (view.isDraft) reasons.push('draft');
+  if (view.author && view.author.login === state.me) reasons.push('author is me');
+  for (const t of state.threads) {
+    if (['blocker', 'suggestion'].includes(t.severity) && ['open', 'pushed-back'].includes(t.status)) {
+      reasons.push(`thread ${t.id} ${t.severity} ${t.status}`);
+    }
+  }
+  for (const t of state.threads) {
+    if (t.status === 'escalated') reasons.push(`thread ${t.id} escalated`);
+  }
+  return reasons;
+}
+
+function cmdReady(flags) {
+  need(flags, 'dir');
+  if (flags['delta-blockers'] !== undefined) intFlag(flags, 'delta-blockers', 0);
+  const state = loadState(flags.dir);
+  const reasons = holdReasons(state, viewPr(state), flags);
+  return reasons.length ? `hold: ${reasons.join('; ')}` : 'ready';
+}
+
+// loadPayload reads the payload file: a review body for GitHub and one meta
+// entry per comment. Any other shape is a usage error.
+function loadPayload(file) {
+  let payload;
+  try { payload = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw usageError(`cannot read the payload ${file}`); }
+  const review = payload && payload.review;
+  const ok = review && typeof review === 'object' && typeof review.commit_id === 'string' && review.commit_id
+    && typeof review.event === 'string' && typeof review.body === 'string' && Array.isArray(review.comments)
+    && Array.isArray(payload.meta);
+  if (!ok) throw usageError('the payload needs review.commit_id, event, body, comments, and meta');
+  if (payload.meta.length !== review.comments.length) {
+    throw usageError(`the payload has ${review.comments.length} comments and ${payload.meta.length} meta entries`);
+  }
+  if (!payload.meta.every((m) => m && typeof m === 'object' && SEVERITIES.includes(m.severity))) {
+    throw usageError(`each meta entry needs a severity of ${SEVERITIES.join(', ')}`);
+  }
+  return payload;
+}
+
+// findPosted returns the review of this round that GitHub already holds: by
+// `me`, at the commit, with the body and event of `review`, submitted after the
+// round began, and not recorded by any round. The start is cut to whole seconds,
+// less SKEW_MS, as GitHub keeps seconds.
+function findPosted(state, round, review) {
+  const { owner, repo, number } = state.pr;
+  const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/reviews`, '--paginate']);
+  const since = Math.floor(Date.parse(round.started_at) / 1000) * 1000 - SKEW_MS;
+  const recorded = new Set(state.rounds.map((x) => x.review_id).filter((id) => id !== null && id !== undefined));
+  return parsePages(text, 'reviews').find((r) => r && r.user && r.user.login === state.me
+    && !recorded.has(r.id) && r.state === REVIEW_STATES[review.event]
+    && r.commit_id === review.commit_id && r.body === review.body
+    && typeof r.submitted_at === 'string' && Date.parse(r.submitted_at) >= since) || null;
+}
+
+// readSent returns the payload that a round already wrote (and may have
+// posted), or null when the round has no review file. A broken file is exit 3.
+function readSent(dir, n) {
+  const reviewFile = path.join(dir, `round-${n}.review.json`);
+  if (!fs.existsSync(reviewFile)) return null;
+  try {
+    const review = JSON.parse(fs.readFileSync(reviewFile, 'utf8'));
+    const { meta } = loadPayload(path.join(dir, `round-${n}.json`));
+    if (!review || !Array.isArray(review.comments) || meta.length !== review.comments.length) throw new Error('mismatch');
+    return { review, meta };
+  } catch (e) {
+    throw new RelayError(3, `pr: the files of round ${n} in ${dir} are broken`);
+  }
+}
+
+// fetchThreads returns one thread per comment of the posted review, with the
+// severity of the payload comment that has the same path, line, and body.
+function fetchThreads(state, payload, reviewId, n) {
+  const { owner, repo, number } = state.pr;
+  const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/reviews/${reviewId}/comments`, '--paginate']);
+  const used = new Set();
+  const threads = [];
+  for (const c of parsePages(text, 'review comments')) {
+    const line = c.line ?? c.original_line ?? null;
+    const i = payload.review.comments.findIndex((p, k) => !used.has(k)
+      && p.path === c.path && p.line === line && p.body === c.body);
+    if (i >= 0) used.add(i);
+    threads.push({ id: c.id, path: c.path, line, severity: i >= 0 ? payload.meta[i].severity : null,
+      round: n, status: 'open', last_reply_seen: 0, pushbacks: 0 });
+  }
+  return threads;
+}
+
+// cmdPost posts the payload as one review, after the guards: the driver,
+// --confirmed under --confirm, the gh account, the PR head, and the approval
+// rules. A round whose post may have reached GitHub adopts that review.
+function cmdPost(flags) {
+  need(flags, 'dir', 'payload');
+  if (flags['delta-blockers'] !== undefined) intFlag(flags, 'delta-blockers', 0);
+  const payload = loadPayload(flags.payload);
+  const { review } = payload;
+  const dir = path.resolve(flags.dir);
+  const state = loadState(dir);
+  const sid = sessionId();
+  if (!state.driver || !sid || state.driver.session !== sid) {
+    throw new RelayError(4, `pr: this session is not the driver of ${state.pr.url}`);
+  }
+  if (state.mode.confirm && !flags.confirmed) throw new Outcome(7, 'refused: --confirmed is missing under --confirm');
+  const login = gh(['api', 'user', '--jq', '.login']).trim();
+  if (login !== state.me) throw new RelayError(5, `pr: gh acts as ${login || 'no account'}, not ${state.me}`);
+  const view = viewPr(state);
+  if (view.state !== 'OPEN' || view.headRefOid !== review.commit_id) {
+    throw new Outcome(6, `moved ${view.state} ${view.headRefOid}`);
+  }
+  const last = state.rounds[state.rounds.length - 1];
+  const resume = last !== undefined && (last.review_id === null || last.review_id === undefined);
+  const n = resume ? last.n : (last ? last.n + 1 : 1);
+  if (review.event === 'APPROVE') {
+    const reasons = holdReasons(state, view, flags);
+    if (payload.meta.some((m) => m.severity === 'blocker')) reasons.push('a blocker in the review');
+    if (n === 1 && payload.meta.some((m) => m.severity === 'suggestion')) reasons.push('a suggestion in round 1');
+    if (reasons.length) throw new Outcome(7, `refused: approval held by ${reasons.join('; ')}`);
+  }
+  if (!EVENTS.includes(review.event)) throw usageError(`the event must be one of ${EVENTS.join(', ')}`);
+  const at = now();
+  const round = resume ? last : { n, head: review.commit_id, started_at: at, review_id: null, event: null, posted_at: null };
+  // A resumed round looks for the review it may have sent: the bytes of its
+  // review file when there is one, else the current payload.
+  let sent = payload;
+  let posted = null;
+  if (resume) {
+    const saved = readSent(dir, n);
+    posted = findPosted(state, last, saved ? saved.review : review);
+    if (posted && saved) sent = saved;
+  }
+  const adopted = posted !== null;
+  Object.assign(round, {
+    head: sent.review.commit_id,
+    delta_blockers: flags['delta-blockers'] === undefined ? 0 : Number(flags['delta-blockers']),
+    delta_sampled: flags['delta-sampled'] === true,
+  });
+  if (!resume) state.rounds.push(round);
+  if (!adopted) {
+    const reviewFile = path.join(dir, `round-${n}.review.json`);
+    writeJSONAtomic(path.join(dir, `round-${n}.json`), payload);
+    writeJSONAtomic(reviewFile, review);
+    saveState(dir, state);
+    const { owner, repo, number } = state.pr;
+    const res = ghRun(['api', '--method', 'POST', `repos/${owner}/${repo}/pulls/${number}/reviews`, '--input', reviewFile]);
+    if (res.code !== 0) throw new Outcome(8, (res.stdout.trim() || res.stderr.trim() || `gh exited ${res.code}`));
+    try { posted = JSON.parse(res.stdout); } catch (e) { posted = null; }
+  }
+  if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0) {
+    throw new RelayError(3, `pr: GitHub gave no valid review id: ${JSON.stringify(posted)}`);
+  }
+  // The round is recorded as posted in one write, only after its threads were
+  // read, so that a failure before it leaves a round that the next post resumes.
+  const threads = fetchThreads(state, sent, posted.id, n);
+  const { event } = sent.review;
+  Object.assign(round, { review_id: posted.id, event, posted_at: adopted ? posted.submitted_at : at });
+  state.threads.push(...threads);
+  state.reviewed_head = sent.review.commit_id;
+  state.status = event === 'APPROVE' ? 'approved' : 'watching';
+  state.reason = '';
+  state.last_event_at = at;
+  saveState(dir, state);
+  const url = typeof posted.html_url === 'string' && posted.html_url ? posted.html_url : `${state.pr.url}#pullrequestreview-${posted.id}`;
+  return `posted ${url} ${posted.id} ${event} ${sent.review.comments.length}`;
+}
+
 const VERBS = {
   dir: cmdDir,
   init: cmdInit,
@@ -272,6 +516,8 @@ const VERBS = {
   set: cmdSet,
   'thread set': cmdThreadSet,
   decide: cmdDecide,
+  ready: cmdReady,
+  post: cmdPost,
 };
 
 try {
@@ -279,6 +525,10 @@ try {
   const out = VERBS[verb](flags);
   if (out) console.log(out);
 } catch (e) {
+  if (e instanceof Outcome) {
+    process.stdout.write(`${e.message}\n`);
+    process.exit(e.code);
+  }
   if (e instanceof RelayError) {
     process.stderr.write(`${e.message}\n`);
     process.exit(e.code);
