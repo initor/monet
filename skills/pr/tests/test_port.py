@@ -136,6 +136,19 @@ class PrPort(unittest.TestCase):
         self.assertIn('<pr> ready --dir <dir>', step)
         self.assertIn('At most 15 comments', step)
 
+    def test_dropped_findings_still_hold_approval(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('The event counts every blocker and suggestion that the review found and that was not '
+                      'refuted, also one that is not posted.', step)
+        self.assertIn('A blocker or a suggestion that is dropped as a repeat, or that stays unverified, '
+                      'still gives `COMMENT`, never `APPROVE`.', step)
+        self.assertIn('A nit that is dropped as a repeat does not change the event.', step)
+        self.assertIn('When no comment is left to post, post one `COMMENT` review with an empty `comments` list.',
+                      step)
+        self.assertIn('say that the open point already stands on the PR and name where', step)
+        self.assertIn('say in one sentence that one point is still being checked and that approval waits for it',
+                      step)
+
     def test_body_rule(self):
         step = self.step('Step 8: Choose the event and build the payload')
         self.assertIn('The body is one or two sentences under the Voice rules. It names one specific thing '
