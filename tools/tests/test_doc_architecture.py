@@ -189,6 +189,13 @@ class ArchitectureDoc(unittest.TestCase):
                                   r"its Brain session and in `<run>/dev`, so that each "
                                   r"session of a run relays itself\.$")
 
+    def test_hook_names_the_session_config(self):
+        body = section(doc_text(), "hook")
+        self.assertSentence(body, r"^A session can also arm the relay for itself: "
+                                  r"`hooks/relay-ctl\.mjs arm` writes a config for that one "
+                                  r"session in the hook's state dir, and that config wins "
+                                  r"over the project file\.$")
+
     def test_readme_links_the_source_design(self):
         lines = (ROOT / "README.md").read_text(encoding="utf-8").split("\n")
         line = ("- [Source design](docs/design/source.md): how the source skill "

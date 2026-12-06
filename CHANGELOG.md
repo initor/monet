@@ -6,6 +6,7 @@ This file lists the notable changes to monet in each release. The format follows
 
 ### Added
 
+- The relay hook takes a per-session config. `hooks/relay-ctl.mjs arm --procedure <file>` arms the relay for one session in any folder, with no `.claude/handoff-relay.json`.
 - The handoff relay hook warns once when Claude Code compacts a session by itself below the relay threshold. The warning gives the numbers, names `.claude/handoff-relay.json`, and suggests a `window_tokens` value. Before, a `window_tokens` larger than the point where Claude Code compacts kept the relay silent, with no sign.
 
 ### Changed
