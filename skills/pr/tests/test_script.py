@@ -528,7 +528,7 @@ class PostCommand(unittest.TestCase):
         self.payload()
         rejected = '{"message":"Validation Failed","errors":["Line could not be resolved"]}'
         other = [{'id': 7, 'user': {'login': 'reviewer'}, 'commit_id': 'old1', 'body': 'Two notes.',
-                  'submitted_at': '2026-12-05T10:05:00Z', 'html_url': URL + '#pullrequestreview-7'}]
+                  'state': 'COMMENTED', 'submitted_at': '2026-12-05T10:05:00Z', 'html_url': URL + '#pullrequestreview-7'}]
         self.routes(reviews=json.dumps(other), comments=self.posted_comments(),
                     first=[{'match': '--method POST', 'stdout': rejected, 'code': 1, 'once': True}])
         before = self.state()
@@ -561,9 +561,9 @@ class PostCommand(unittest.TestCase):
         self.started_round()
         reviews = [
             [{'id': 899, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'other',
-              'submitted_at': '2026-12-05T09:40:00Z', 'html_url': URL + '#pullrequestreview-899'}],
+              'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:40:00Z', 'html_url': URL + '#pullrequestreview-899'}],
             [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
-              'submitted_at': '2026-12-05T09:31:00Z', 'html_url': REVIEW_URL}],
+              'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:31:00Z', 'html_url': REVIEW_URL}],
         ]
         self.routes(reviews=''.join(json.dumps(page) for page in reviews), comments=self.posted_comments())
         proc = self.post()
@@ -580,13 +580,13 @@ class PostCommand(unittest.TestCase):
         reviews = [
             # The owner's own review in the GitHub UI, at the same commit, with another body.
             {'id': 801, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Looks fine to me.',
-             'submitted_at': '2026-12-05T09:45:00Z'},
+             'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:45:00Z'},
             # The same body, but submitted before the round began.
             {'id': 802, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
-             'submitted_at': '2026-12-05T09:00:00Z'},
+             'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:00:00Z'},
             # The same body and commit, by another user.
             {'id': 803, 'user': {'login': 'builder'}, 'commit_id': HEAD, 'body': 'Two notes.',
-             'submitted_at': '2026-12-05T09:45:00Z'},
+             'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:45:00Z'},
         ]
         self.routes(reviews=json.dumps(reviews), comments=self.posted_comments())
         self.post()
@@ -601,7 +601,7 @@ class PostCommand(unittest.TestCase):
         self.state_file.write_text(self.state_file.read_text(encoding='utf-8').replace(
             '2026-12-05T09:30:00Z', '2026-12-05T09:30:00.700Z'), encoding='utf-8')
         mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
-                 'submitted_at': '2026-12-05T09:30:00Z', 'html_url': REVIEW_URL}]
+                 'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:30:00Z', 'html_url': REVIEW_URL}]
         self.routes(reviews=json.dumps(mine), comments=self.posted_comments())
         self.post()
         self.assertEqual(self.posts(), [])
@@ -620,7 +620,7 @@ class PostCommand(unittest.TestCase):
     def test_failed_thread_fetch_retry_posts_once(self):
         self.payload()
         mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
-                 'submitted_at': NOW, 'html_url': REVIEW_URL}]
+                 'state': 'COMMENTED', 'submitted_at': NOW, 'html_url': REVIEW_URL}]
         self.routes(reviews=json.dumps(mine), comments=self.posted_comments(),
                     first=[{'match': 'reviews/900/comments', 'stdout': '', 'code': 1, 'once': True}])
         self.post(code=3)
@@ -641,7 +641,7 @@ class PostCommand(unittest.TestCase):
         (self.dir / 'round-1.review.json').write_text(json.dumps(sent['review']), encoding='utf-8')
         self.payload(body='Two short notes.')
         mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
-                 'submitted_at': '2026-12-05T09:31:00Z', 'html_url': REVIEW_URL}]
+                 'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:31:00Z', 'html_url': REVIEW_URL}]
         self.routes(reviews=json.dumps(mine), comments=self.posted_comments())
         proc = self.post()
         self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
@@ -674,6 +674,33 @@ class PostCommand(unittest.TestCase):
         before = self.state()
         proc = self.post(code=7)
         self.assert_refused(proc, before, 'approval held by a suggestion in round 1')
+
+    def test_never_adopts_a_review_an_earlier_round_recorded(self):
+        # Round 1 posted review 900 at this head with an empty body. Round 2, at the same head and
+        # body, began 3 minutes later and has no review id after a failed post.
+        round1 = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': '',
+                   'state': 'COMMENTED', 'submitted_at': '2026-12-05T10:00:00Z', 'html_url': REVIEW_URL}]
+        for event in ('APPROVE', 'COMMENT'):
+            with self.subTest(event=event):
+                self.write_state(self.base_state())
+                self.edit_state(rounds=[
+                    {'n': 1, 'head': HEAD, 'started_at': '2026-12-05T09:59:00Z', 'delta_blockers': 0,
+                     'delta_sampled': False, 'review_id': 900, 'event': 'COMMENT',
+                     'posted_at': '2026-12-05T10:00:00Z'},
+                    {'n': 2, 'head': HEAD, 'started_at': '2026-12-05T10:03:00Z', 'delta_blockers': 0,
+                     'delta_sampled': False, 'review_id': None, 'event': None, 'posted_at': None}],
+                    threads=[thread(5001, 'nit', 'open')])
+                self.payload(event=event, comments=(), severities=(), body='')
+                self.routes(reviews=json.dumps(round1), first=[
+                    {'match': 'reviews/901/comments', 'stdout': '[]'},
+                    {'match': '--method POST', 'stdout': json.dumps({'id': 901, 'html_url': URL + '#r901'})}])
+                proc = self.post(now='2026-12-05T10:04:00Z')
+                self.assertEqual(proc.stdout, f'posted {URL}#r901 901 {event} 0\n')
+                self.assertEqual(len(self.posts()), 1)
+                state = self.state()
+                self.assertEqual([(r['n'], r['review_id']) for r in state['rounds']], [(1, 900), (2, 901)])
+                ids = [t['id'] for t in state['threads']]
+                self.assertEqual(len(ids), len(set(ids)))
 
     def test_payload_lengths_must_match(self):
         self.payload(severities=('blocker',))

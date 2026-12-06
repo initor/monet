@@ -62,6 +62,8 @@ const EVENTS = ['APPROVE', 'COMMENT'];
 const SEVERITIES = ['blocker', 'suggestion', 'nit'];
 // SKEW_MS is how far GitHub's clock may lag ours when a crashed round looks for its review.
 const SKEW_MS = 5 * 60 * 1000;
+// REVIEW_STATES maps each event that post sends to the state GitHub gives the review.
+const REVIEW_STATES = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' };
 
 function usageError(message) {
   return new RelayError(2, message ? `pr: ${message}` : USAGE);
@@ -383,13 +385,16 @@ function loadPayload(file) {
 }
 
 // findPosted returns the review of this round that GitHub already holds: by
-// `me`, at the commit and with the body of `review`, submitted after the round
-// began. The start is cut to whole seconds, less SKEW_MS, as GitHub keeps seconds.
+// `me`, at the commit, with the body and event of `review`, submitted after the
+// round began, and not recorded by any round. The start is cut to whole seconds,
+// less SKEW_MS, as GitHub keeps seconds.
 function findPosted(state, round, review) {
   const { owner, repo, number } = state.pr;
   const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/reviews`, '--paginate']);
   const since = Math.floor(Date.parse(round.started_at) / 1000) * 1000 - SKEW_MS;
+  const recorded = new Set(state.rounds.map((x) => x.review_id).filter((id) => id !== null && id !== undefined));
   return parsePages(text, 'reviews').find((r) => r && r.user && r.user.login === state.me
+    && !recorded.has(r.id) && r.state === REVIEW_STATES[review.event]
     && r.commit_id === review.commit_id && r.body === review.body
     && typeof r.submitted_at === 'string' && Date.parse(r.submitted_at) >= since) || null;
 }
