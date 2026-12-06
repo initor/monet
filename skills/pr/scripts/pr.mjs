@@ -675,11 +675,15 @@ function cmdReply(flags) {
 }
 
 // cmdDeltaBase prints the commit that a later round diffs from: the reviewed
-// head when the clone has it after a fetch of origin, else WHOLE (nothing was
-// reviewed yet, or a force-push removed the reviewed head).
+// head when, after a fetch, the clone has it and it is an ancestor of the
+// current head of the PR (the ref refs/pull/<n>/head of origin), else WHOLE
+// (nothing was reviewed yet, or a force-push removed the reviewed head). The
+// PR head comes from the remote, not from the checkout of the clone. An empty
+// reviewed head prints WHOLE with no fetch.
 function cmdDeltaBase(flags) {
   need(flags, 'dir', 'clone');
-  const head = loadState(flags.dir).reviewed_head;
+  const state = loadState(flags.dir);
+  const head = state.reviewed_head;
   if (head === '') return 'WHOLE';
   if (typeof head !== 'string' || !COMMIT_ID.test(head)) {
     throw new RelayError(3, `pr: the reviewed head in the state is not a commit id: ${JSON.stringify(head)}`);
@@ -687,11 +691,22 @@ function cmdDeltaBase(flags) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
   const git = (args) => execFileSync('git', ['-C', flags.clone, ...args],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, env });
-  try { git(['fetch', 'origin']); } catch (e) {
+  const failed = (what, e) => {
     const why = (e.stderr && String(e.stderr).trim()) || e.message;
-    throw new RelayError(3, `pr: git -C ${flags.clone} fetch origin failed: ${why}`);
-  }
+    return new RelayError(3, `pr: git -C ${flags.clone} ${what} failed: ${why}`);
+  };
+  const prRef = `refs/pull/${state.pr.number}/head`;
+  let prHead;
+  try {
+    git(['fetch', 'origin']);
+    git(['fetch', 'origin', prRef]);
+    prHead = git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}']).trim();
+  } catch (e) { throw failed(`fetch origin ${prRef}`, e); }
   try { git(['cat-file', '-e', `${head}^{commit}`]); } catch (e) { return 'WHOLE'; }
+  try { git(['merge-base', '--is-ancestor', head, prHead]); } catch (e) {
+    if (e.status === 1) return 'WHOLE';
+    throw failed('merge-base --is-ancestor', e);
+  }
   return head;
 }
 

@@ -1585,7 +1585,7 @@ class DeltaBase(unittest.TestCase):
         self.git('-c', 'init.defaultBranch=main', 'init', '-q', str(self.work))
         self.git('-C', str(self.work), 'remote', 'add', 'origin', self.remote.as_uri())
         self.base = self.commit('base')
-        self.git('-C', str(self.work), 'push', '-q', 'origin', 'main')
+        self.push('main', 'refs/pull/12/head')
 
     def git(self, *args, code=0):
         proc = subprocess.run(['git', *args], capture_output=True, text=True, env=self.env, timeout=30,
@@ -1596,6 +1596,16 @@ class DeltaBase(unittest.TestCase):
     def commit(self, message):
         self.git('-C', str(self.work), 'commit', '-q', '--allow-empty', '-m', message)
         return self.git('-C', str(self.work), 'rev-parse', 'HEAD')
+
+    def push(self, *refs):
+        """Force-push the HEAD of the work repo to each ref of the remote (a branch name or a full ref)."""
+        self.git('-C', str(self.work), 'push', '-q', '--force', 'origin',
+                 *[f'HEAD:{r if r.startswith("refs/") else "refs/heads/" + r}' for r in refs])
+
+    def rewrite(self):
+        """Make a commit on the base that does not descend from the work HEAD of now."""
+        self.git('-C', str(self.work), 'reset', '-q', '--hard', self.base)
+        return self.commit('rewritten')
 
     def do_clone(self):
         # A file:// URL makes git use its transport, so the clone gets only the objects that a ref reaches.
@@ -1617,8 +1627,9 @@ class DeltaBase(unittest.TestCase):
     def test_prints_the_reviewed_head(self):
         self.do_clone()
         reviewed = self.commit('reviewed')
-        self.git('-C', str(self.work), 'push', '-q', 'origin', 'main')
-        # The clone has not fetched the reviewed head yet: delta-base fetches it.
+        self.commit('more work')
+        # The PR ref moved forward past the reviewed head, and the clone has fetched neither.
+        self.push('refs/pull/12/head')
         self.assertFalse(self.has(reviewed))
         self.assertEqual(self.delta_base(reviewed), reviewed + '\n')
         self.assertTrue(self.has(reviewed))
@@ -1626,14 +1637,35 @@ class DeltaBase(unittest.TestCase):
     def test_force_push_gives_whole(self):
         # Review Focus 2: the reviewed commit exists in no ref and was never fetched.
         reviewed = self.commit('reviewed')
-        self.git('-C', str(self.work), 'push', '-q', 'origin', 'main')
-        self.git('-C', str(self.work), 'reset', '-q', '--hard', self.base)
-        self.commit('rewritten')
-        self.git('-C', str(self.work), 'push', '-q', '--force', 'origin', 'main')
+        self.push('main', 'refs/pull/12/head')
+        self.rewrite()
+        self.push('main', 'refs/pull/12/head')
         self.do_clone()
         self.assertFalse(self.has(reviewed))
         self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
         self.assertFalse(self.has(reviewed))
+
+    def test_force_push_gives_whole_when_the_clone_holds_the_old_head(self):
+        # Review Focus 2 in the real flow: the review clone fetched and checked out the reviewed head.
+        self.do_clone()
+        reviewed = self.commit('reviewed')
+        self.push('refs/pull/12/head')
+        self.git('-C', str(self.clone), 'fetch', '-q', 'origin', 'refs/pull/12/head')
+        self.git('-C', str(self.clone), 'checkout', '-q', '--detach', reviewed)
+        self.rewrite()
+        self.push('refs/pull/12/head')
+        self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
+        self.assertTrue(self.has(reviewed))
+
+    def test_reviewed_head_on_another_branch_gives_whole(self):
+        reviewed = self.commit('reviewed')
+        self.push('keep', 'refs/pull/12/head')
+        self.rewrite()
+        self.push('refs/pull/12/head')
+        self.do_clone()
+        # The clone holds the commit through origin/keep, but the PR no longer does.
+        self.assertTrue(self.has(reviewed))
+        self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
 
     def test_no_reviewed_head_gives_whole(self):
         self.do_clone()
@@ -1643,6 +1675,9 @@ class DeltaBase(unittest.TestCase):
         self.do_clone()
         # A reviewed head that is not a commit id is a broken state: git never sees it as an option.
         self.assertEqual(self.delta_base('--upload-pack=touch x', code=3), '')
+        # A PR ref that the remote does not hold is a failed fetch, not WHOLE.
+        self.git('-C', str(self.work), 'push', '-q', 'origin', ':refs/pull/12/head')
+        self.assertEqual(self.delta_base(self.base, code=3), '')
         shutil.rmtree(self.remote)
         self.assertEqual(self.delta_base(self.base, code=3), '')
         self.state_file.unlink()
