@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-import time
+import threading
 import unittest
 from pathlib import Path
 
@@ -1006,7 +1006,8 @@ class WatchCommand(unittest.TestCase):
         self.answer(head='beef99')
         self.assertEqual(self.watch(10), 'PENDING\n')
         failures = [
-            {'match': 'api graphql', 'stdout': '', 'code': 1},
+            # A body that parses as a good answer: only the exit code tells that the call failed.
+            {'match': 'api graphql', 'stdout': gql(head='cafe77'), 'code': 1},
             {'match': 'api graphql', 'stdout': ''},
             {'match': 'api graphql', 'stdout': json.dumps({'errors': [{'message': 'API rate limit exceeded'}],
                                                            'data': json.loads(gql(head='cafe77'))['data']})},
@@ -1085,12 +1086,47 @@ class WatchCommand(unittest.TestCase):
         self.assertEqual(self.watch(week), 'DEADLINE\n')
         self.assertEqual(self.watch(week, once=False, poll='0.05'), 'DEADLINE\n')
         self.assertEqual((self.watch_file.read_bytes(), self.state_file.read_bytes()), before)
-        # Pending lines hold the deadline off, also when the poll fails.
+
+    def test_deadline_ends_a_watch_with_pending_lines_when_gh_fails(self):
+        week = 7 * 24 * 3600
+        self.baseline()
         self.answer(head='beef99')
         self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.state()['last_event_at'], at(10))
         self.answer({'match': 'api graphql', 'stdout': '', 'code': 1})
-        self.edit_state(last_event_at=NOW)
-        self.assertEqual(self.watch(week + 10), 'PENDING\n')
+        before = (self.watch_file.read_bytes(), self.state_file.read_bytes())
+        self.assertEqual(self.watch(week + 9), 'PENDING\n')
+        self.assertFalse(self.log_file.exists())
+        # 7 days after the last event, the pending lines come out with DEADLINE, and the log gets them.
+        self.assertEqual(self.watch(week + 10), f'HEAD {HEAD} beef99\nDEADLINE\n')
+        self.assertEqual(self.log_file.read_text(encoding='utf-8'), f'{at(week + 10)} HEAD {HEAD} beef99\n')
+        # A failed poll changes nothing in watch.json or state.json.
+        self.assertEqual((self.watch_file.read_bytes(), self.state_file.read_bytes()), before)
+        # Without --once the run ends the same way, so --max-seconds 0 does not run for ever.
+        self.log_file.unlink()
+        self.assertEqual(self.watch(week + 10, once=False, poll='0.05'), f'HEAD {HEAD} beef99\nDEADLINE\n')
+        # With a working poll, the pending lines settle after the quiet time, as before.
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(week + 10), f'HEAD {HEAD} beef99\n')
+
+    def test_bad_last_event_at_exits_3(self):
+        self.baseline()
+        before = self.watch_file.read_bytes()
+        for value in ('soon', '', None, 5, ['2026-12-05T10:00:00Z']):
+            with self.subTest(value=value):
+                self.edit_state(last_event_at=value)
+                state = self.state_file.read_bytes()
+                proc = subprocess.run([NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), '--max-seconds', '0'],
+                                      capture_output=True, text=True, env=dict(self.env(), MONET_PR_NOW=at(10)),
+                                      timeout=30, check=False)
+                self.assertEqual((proc.returncode, proc.stdout), (3, ''))
+                self.assertIn('last_event_at', proc.stderr)
+                self.assertEqual((self.watch_file.read_bytes(), self.state_file.read_bytes()), (before, state))
+        state = self.state()
+        del state['last_event_at']
+        self.write_state(state)
+        self.watch(10, code=3)
+        self.assertEqual(len(self.graphql_calls()), 1)
 
     def test_deadline_after_seven_days(self):
         week = 7 * 24 * 3600
@@ -1145,10 +1181,12 @@ class WatchCommand(unittest.TestCase):
     def test_max_seconds_prints_expired(self):
         self.baseline()
         self.answer(head='beef99')
-        start = time.monotonic()
-        self.assertEqual(self.watch(10, '--max-seconds', '0.2', once=False, poll='0.05'), 'EXPIRED\n')
-        self.assertLess(time.monotonic() - start, 10)
-        self.assertGreaterEqual(len(self.graphql_calls()), 1)
+        # The next sleep of 30 s would pass --max-seconds 20, so the run ends after one poll, with no sleep.
+        env = dict(self.env(poll='30'), MONET_PR_NOW=at(10), MONET_PR_TRACE_SLEEP='1')
+        proc = subprocess.run([NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), '--max-seconds', '20'],
+                              capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, 'EXPIRED\n', ''))
+        self.assertEqual(len(self.graphql_calls()), 1)
         # The pending line stays for the next run.
         self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'],
                          [f'HEAD {HEAD} beef99'])
@@ -1156,30 +1194,39 @@ class WatchCommand(unittest.TestCase):
         self.assertEqual(self.watch(700, '--max-seconds', '5', once=False, poll='0.05'), f'HEAD {HEAD} beef99\n')
 
     def test_poll_interval_follows_the_last_event(self):
-        # The run ends with EXPIRED, at once, when the next sleep would pass --max-seconds. So a run
-        # that is still alive after a moment is asleep with a sleep shorter than --max-seconds.
-        def alive(seconds, max_seconds):
-            env = self.env()
-            env['MONET_PR_NOW'] = at(seconds)
+        # With MONET_PR_TRACE_SLEEP set, the run writes the sleep it chose to stderr before it sleeps. A
+        # run whose next sleep would pass --max-seconds ends with EXPIRED instead, and sleeps not at all.
+        def chosen_sleep(seconds, max_seconds):
+            env = dict(self.env(), MONET_PR_NOW=at(seconds), MONET_PR_TRACE_SLEEP='1')
             proc = subprocess.Popen([NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), '--max-seconds',
-                                     max_seconds], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                                     max_seconds], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=env)
+            # A run that hangs is killed, so that a fault fails the test and never stalls it.
+            guard = threading.Timer(25, proc.kill)
+            guard.start()
             try:
-                out, err = proc.communicate(timeout=1.5)
-            except subprocess.TimeoutExpired:
+                line = proc.stderr.readline()
+                if line:
+                    return line
+                out, err = proc.communicate()
+                self.assertEqual((proc.returncode, out, err), (0, 'EXPIRED\n', ''))
+                return 'EXPIRED'
+            finally:
+                guard.cancel()
                 proc.kill()
                 proc.communicate()
-                return True
-            self.assertEqual((proc.returncode, out, err), (0, b'EXPIRED\n', b''))
-            return False
 
         self.baseline()
         day = 24 * 3600
         # Under 24 hours after the last event, the sleep is 120 s.
-        self.assertFalse(alive(day - 1, '119'))
-        self.assertTrue(alive(day - 1, '121'))
+        self.assertEqual(chosen_sleep(day - 1, '119'), 'EXPIRED')
+        self.assertEqual(chosen_sleep(day - 1, '121'), 'sleep 120\n')
         # After that, it is 600 s.
-        self.assertFalse(alive(day, '599'))
-        self.assertTrue(alive(day, '601'))
+        self.assertEqual(chosen_sleep(day, '599'), 'EXPIRED')
+        self.assertEqual(chosen_sleep(day, '601'), 'sleep 600\n')
+        # MONET_PR_POLL_SECONDS only replaces the sleep.
+        self.gh_env['MONET_PR_POLL_SECONDS'] = '7'
+        self.assertEqual(chosen_sleep(day, '601'), 'sleep 7\n')
 
     def test_watch_refuses_bad_input(self):
         self.baseline()

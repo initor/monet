@@ -24,8 +24,10 @@
 // watch polls the PR, keeps its baseline and pending event lines in
 // <d>/watch.json, and appends each line it prints to <d>/events.log. It prints
 // only when it exits: the event lines once they settled, DEADLINE, EXPIRED,
-// or with --once PENDING. MONET_PR_POLL_SECONDS replaces the sleep between
-// polls, for tests only.
+// or with --once PENDING. When gh cannot poll 7 days after the last event, it
+// prints the pending lines and DEADLINE. For tests only, MONET_PR_POLL_SECONDS
+// replaces the sleep between polls, and MONET_PR_TRACE_SLEEP (when set) makes
+// watch write `sleep <seconds>` to stderr before each sleep.
 //
 // Exit codes: 0 done. 2 usage error or a missing input (also: no session id).
 // 3 any other failure. 4 this session is not the driver. 5 gh acts as another
@@ -772,21 +774,35 @@ function diffPr(state, base, pr) {
   return { lines, baseline };
 }
 
-// pastDeadline is true when nothing is pending and 7 days passed since the
-// last event.
-function pastDeadline(watch, state, at) {
-  return !watch.pending.length && Date.parse(at) - Date.parse(state.last_event_at) >= DEADLINE_MS;
+// eventTime is last_event_at of the state in ms, or NaN when it is no time.
+function eventTime(state) {
+  return typeof state.last_event_at === 'string' ? Date.parse(state.last_event_at) : NaN;
+}
+
+// pastDeadline is true when 7 days passed since the last event.
+function pastDeadline(state, at) {
+  return Date.parse(at) - eventTime(state) >= DEADLINE_MS;
+}
+
+// logLines appends each line to <dir>/events.log, after the time `at`.
+function logLines(dir, at, lines) {
+  fs.appendFileSync(path.join(dir, 'events.log'), lines.map((l) => `${at} ${l}\n`).join(''), { mode: 0o600 });
 }
 
 // pollOnce runs one poll at `at`, and records what changed. It returns the
 // output that ends the watch, or null to go on. A poll that did not count
-// changes nothing, but the deadline still holds.
+// changes nothing, but the deadline still holds: past it, the watch ends with
+// the pending lines, as they can no longer settle.
 function pollOnce(dir, at, quiet) {
   const watchFile = path.join(dir, 'watch.json');
   const state = loadState(dir);
   const watch = loadWatch(watchFile);
   const pr = fetchPr(state);
-  if (pr === null) return pastDeadline(watch, state, at) ? 'DEADLINE' : null;
+  if (pr === null) {
+    if (!pastDeadline(state, at)) return null;
+    if (watch.pending.length) logLines(dir, at, watch.pending);
+    return [...watch.pending, 'DEADLINE'].join('\n');
+  }
   const before = JSON.stringify(watch);
   const { lines, baseline } = diffPr(state, watch.baseline, pr);
   watch.baseline = baseline;
@@ -804,10 +820,10 @@ function pollOnce(dir, at, quiet) {
   let out = null;
   if (watch.pending.length && (quietFor >= quiet || watch.pending.some((l) => SETTLE_AT_ONCE.includes(l)))) {
     out = watch.pending.join('\n');
-    fs.appendFileSync(path.join(dir, 'events.log'), watch.pending.map((l) => `${at} ${l}\n`).join(''), { mode: 0o600 });
+    logLines(dir, at, watch.pending);
     watch.pending = [];
     watch.last_change_at = null;
-  } else if (pastDeadline(watch, state, at)) {
+  } else if (!watch.pending.length && pastDeadline(state, at)) {
     out = 'DEADLINE';
   }
   if (JSON.stringify(watch) !== before) writeJSONAtomic(watchFile, watch);
@@ -819,7 +835,7 @@ function pollOnce(dir, at, quiet) {
 function pollSeconds(dir, at) {
   const fixed = process.env.MONET_PR_POLL_SECONDS;
   if (fixed !== undefined) return Number(fixed);
-  const age = Date.parse(at) - Date.parse(loadState(dir).last_event_at);
+  const age = Date.parse(at) - eventTime(loadState(dir));
   return age < DAY_MS ? POLL_FIRST_DAY_SECONDS : POLL_LATER_SECONDS;
 }
 
@@ -835,7 +851,11 @@ function cmdWatch(flags) {
     throw usageError('MONET_PR_POLL_SECONDS must be more than 0');
   }
   now();
-  loadState(dir);
+  // A last_event_at that is no time would hold the deadline off for ever.
+  const state = loadState(dir);
+  if (Number.isNaN(eventTime(state))) {
+    throw new RelayError(3, `pr: last_event_at in ${stateFile(dir)} is not a time: ${JSON.stringify(state.last_event_at)}`);
+  }
   const start = Date.now();
   for (;;) {
     const at = now();
@@ -844,6 +864,8 @@ function cmdWatch(flags) {
     if (flags.once) return 'PENDING';
     const wait = pollSeconds(dir, at);
     if (maxSeconds > 0 && (Date.now() - start) / 1000 + wait >= maxSeconds) return 'EXPIRED';
+    // A sync write, as the sleep blocks the event loop that would flush stderr.
+    if (process.env.MONET_PR_TRACE_SLEEP) fs.writeSync(2, `sleep ${wait}\n`);
     sleep(wait * 1000);
   }
 }
