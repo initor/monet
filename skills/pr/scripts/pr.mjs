@@ -11,13 +11,15 @@
 //   node pr.mjs decide --dir <d> --text-file <file> [--thread <id>]
 //   node pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]
 //   node pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]
+//   node pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]
+//   node pr.mjs delta-base --dir <d> --clone <path>
 //   node pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]
 //
 // The state is <d>/state.json (version 1). Each write is a rename of a temp file
 // in the same dir. init reads the login of this account and the author of the
 // PR with gh, and makes this session the driver. MONET_PR_NOW (an ISO time)
 // replaces the system clock, and CLAUDE_CODE_SESSION_ID names this session.
-// post is the only verb that writes to GitHub.
+// post and reply are the only verbs that write to GitHub.
 //
 // watch polls the PR, keeps its baseline and pending event lines in
 // <d>/watch.json, and appends each line it prints to <d>/events.log. It prints
@@ -32,6 +34,7 @@
 // response body), and nothing was recorded as posted.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RelayError, readJSON, sessionId, writeJSONAtomic } from '../../../hooks/relay-lib.mjs';
@@ -45,6 +48,8 @@ const USAGE = [
   '       pr.mjs decide --dir <d> --text-file <file> [--thread <id>]',
   '       pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]',
   '       pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]',
+  '       pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]',
+  '       pr.mjs delta-base --dir <d> --clone <path>',
   '       pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]',
 ].join('\n');
 const PR_URL = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
@@ -63,6 +68,8 @@ const FLAGS = {
   decide: { values: ['dir', 'text-file', 'thread'], switches: [] },
   ready: { values: ['dir', 'delta-blockers'], switches: ['delta-sampled'] },
   post: { values: ['dir', 'payload', 'delta-blockers'], switches: ['delta-sampled', 'confirmed'] },
+  reply: { values: ['dir', 'thread', 'body-file'], switches: ['pushback', 'confirmed'] },
+  'delta-base': { values: ['dir', 'clone'], switches: [] },
   watch: { values: ['dir', 'quiet', 'max-seconds'], switches: ['once'] },
 };
 const VIEW_FIELDS = 'state,isDraft,headRefOid,author';
@@ -73,6 +80,10 @@ const SEVERITIES = ['blocker', 'suggestion', 'nit'];
 const SKEW_MS = 5 * 60 * 1000;
 // REVIEW_STATES maps each event that post sends to the state GitHub gives the review.
 const REVIEW_STATES = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' };
+// MAX_PUSHBACKS is the most replies with --pushback on one thread.
+const MAX_PUSHBACKS = 1;
+// COMMIT_ID is the form of a reviewed head that delta-base hands to git.
+const COMMIT_ID = /^[0-9a-f]{7,64}$/;
 
 function usageError(message) {
   return new RelayError(2, message ? `pr: ${message}` : USAGE);
@@ -316,16 +327,21 @@ function cmdThreadSet(flags) {
   return '';
 }
 
+// readText returns the text of a UTF-8 file, as read. A file that cannot be
+// read, or is not UTF-8, is a usage error.
+function readText(file) {
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch (e) { throw usageError(`cannot read ${file}`); }
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch (e) {
+    throw usageError(`${file} is not UTF-8`);
+  }
+}
+
 // cmdDecide appends the bytes of the file as the text of a decision, as read.
 function cmdDecide(flags) {
   need(flags, 'dir', 'text-file');
   const thread = flags.thread === undefined ? null : intFlag(flags, 'thread', 0);
-  let bytes;
-  try { bytes = fs.readFileSync(flags['text-file']); } catch (e) { throw usageError(`cannot read ${flags['text-file']}`); }
-  let text;
-  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch (e) {
-    throw usageError(`${flags['text-file']} is not UTF-8`);
-  }
+  const text = readText(flags['text-file']);
   const state = loadState(flags.dir);
   if (thread !== null) findThread(state, thread);
   state.decisions.push({ at: now(), thread, text });
@@ -441,6 +457,19 @@ function fetchThreads(state, payload, reviewId, n) {
   return threads;
 }
 
+// guardWrite runs the checks that come before each write to GitHub, in order:
+// this session is the driver (exit 4), --confirmed is given under --confirm
+// (exit 7), and gh acts as `me` (exit 5).
+function guardWrite(state, flags) {
+  const sid = sessionId();
+  if (!state.driver || !sid || state.driver.session !== sid) {
+    throw new RelayError(4, `pr: this session is not the driver of ${state.pr.url}`);
+  }
+  if (state.mode.confirm && !flags.confirmed) throw new Outcome(7, 'refused: --confirmed is missing under --confirm');
+  const login = gh(['api', 'user', '--jq', '.login']).trim();
+  if (login !== state.me) throw new RelayError(5, `pr: gh acts as ${login || 'no account'}, not ${state.me}`);
+}
+
 // cmdPost posts the payload as one review, after the guards: the driver,
 // --confirmed under --confirm, the gh account, the PR head, and the approval
 // rules. A round whose post may have reached GitHub adopts that review.
@@ -451,13 +480,7 @@ function cmdPost(flags) {
   const { review } = payload;
   const dir = path.resolve(flags.dir);
   const state = loadState(dir);
-  const sid = sessionId();
-  if (!state.driver || !sid || state.driver.session !== sid) {
-    throw new RelayError(4, `pr: this session is not the driver of ${state.pr.url}`);
-  }
-  if (state.mode.confirm && !flags.confirmed) throw new Outcome(7, 'refused: --confirmed is missing under --confirm');
-  const login = gh(['api', 'user', '--jq', '.login']).trim();
-  if (login !== state.me) throw new RelayError(5, `pr: gh acts as ${login || 'no account'}, not ${state.me}`);
+  guardWrite(state, flags);
   const view = viewPr(state);
   if (view.state !== 'OPEN' || view.headRefOid !== review.commit_id) {
     throw new Outcome(6, `moved ${view.state} ${view.headRefOid}`);
@@ -516,6 +539,102 @@ function cmdPost(flags) {
   saveState(dir, state);
   const url = typeof posted.html_url === 'string' && posted.html_url ? posted.html_url : `${state.pr.url}#pullrequestreview-${posted.id}`;
   return `posted ${url} ${posted.id} ${event} ${sent.review.comments.length}`;
+}
+
+// sameText is true when two bodies differ at most in CRLF against LF line ends
+// and in whitespace at the end, which is how GitHub may give a body back.
+function sameText(a, b) {
+  const norm = (s) => s.replace(/\r\n/g, '\n').trimEnd();
+  return norm(a) === norm(b);
+}
+
+// findReplied returns the reply that GitHub already holds for a pending entry:
+// by `me`, on the thread of the entry, with the text that was sent, created
+// after the entry was written, and not recorded by any entry. The time rule is
+// the one of findPosted. `body` is the text whose hash the entry holds.
+function findReplied(state, entry, body) {
+  const pendingAt = Date.parse(entry.pending_at);
+  if (Number.isNaN(pendingAt)) throw new RelayError(3, `pr: a reply on thread ${entry.thread} has a bad pending_at`);
+  const { owner, repo, number } = state.pr;
+  const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/comments`, '--paginate']);
+  const since = Math.floor(pendingAt / 1000) * 1000 - SKEW_MS;
+  const recorded = new Set(state.replies.map((r) => r && r.id).filter((id) => id !== null && id !== undefined));
+  return parsePages(text, 'review comments').find((c) => c && c.user && c.user.login === state.me
+    && c.in_reply_to_id === entry.thread && !recorded.has(c.id)
+    && typeof c.body === 'string' && sameText(c.body, body)
+    && typeof c.created_at === 'string' && Date.parse(c.created_at) >= since) || null;
+}
+
+// cmdReply posts the text of the body file as a reply on a thread of the
+// state, after the guards of post and, with --pushback, the pushback limit. An
+// entry in `replies` is written before the post and gets the comment id after
+// it, so that a retry of a reply that may have reached GitHub adopts it.
+function cmdReply(flags) {
+  need(flags, 'dir', 'thread', 'body-file');
+  const id = intFlag(flags, 'thread', 0);
+  const body = readText(flags['body-file']);
+  if (!body.trim()) throw usageError(`${flags['body-file']} holds no text`);
+  const dir = path.resolve(flags.dir);
+  const state = loadState(dir);
+  const thread = findThread(state, id);
+  guardWrite(state, flags);
+  const pushbacks = Number(thread.pushbacks) || 0;
+  if (flags.pushback && pushbacks >= MAX_PUSHBACKS) throw new Outcome(7, `refused: pushback limit on thread ${id}`);
+  const sha = createHash('sha256').update(body, 'utf8').digest('hex');
+  let index = state.replies.findIndex((r) => r && r.thread === id && r.sha256 === sha
+    && (r.id === null || r.id === undefined));
+  let posted = null;
+  if (index >= 0) {
+    posted = findReplied(state, state.replies[index], body);
+  } else {
+    state.replies.push({ thread: id, sha256: sha, pending_at: now(), id: null });
+    index = state.replies.length - 1;
+  }
+  if (posted === null) {
+    // gh sends the JSON file as is, so no shell and no gh field rule (such as
+    // a leading @) can change the text.
+    const input = path.join(dir, `reply-${index + 1}.json`);
+    writeJSONAtomic(input, { body });
+    saveState(dir, state);
+    const { owner, repo, number } = state.pr;
+    const res = ghRun(['api', '--method', 'POST', `repos/${owner}/${repo}/pulls/${number}/comments/${id}/replies`,
+      '--input', input]);
+    if (res.code !== 0) throw new Outcome(8, (res.stdout.trim() || res.stderr.trim() || `gh exited ${res.code}`));
+    try { posted = JSON.parse(res.stdout); } catch (e) { posted = null; }
+  }
+  if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0) {
+    throw new RelayError(3, `pr: GitHub gave no valid comment id: ${JSON.stringify(posted)}`);
+  }
+  // One write records the id, and the pushback with it.
+  state.replies[index].id = posted.id;
+  if (flags.pushback) {
+    thread.pushbacks = pushbacks + 1;
+    thread.status = 'pushed-back';
+  }
+  saveState(dir, state);
+  const url = typeof posted.html_url === 'string' && posted.html_url ? posted.html_url : `${state.pr.url}#discussion_r${posted.id}`;
+  return `replied ${url} ${posted.id}`;
+}
+
+// cmdDeltaBase prints the commit that a later round diffs from: the reviewed
+// head when the clone has it after a fetch of origin, else WHOLE (nothing was
+// reviewed yet, or a force-push removed the reviewed head).
+function cmdDeltaBase(flags) {
+  need(flags, 'dir', 'clone');
+  const head = loadState(flags.dir).reviewed_head;
+  if (head === '') return 'WHOLE';
+  if (typeof head !== 'string' || !COMMIT_ID.test(head)) {
+    throw new RelayError(3, `pr: the reviewed head in the state is not a commit id: ${JSON.stringify(head)}`);
+  }
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const git = (args) => execFileSync('git', ['-C', flags.clone, ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, env });
+  try { git(['fetch', 'origin']); } catch (e) {
+    const why = (e.stderr && String(e.stderr).trim()) || e.message;
+    throw new RelayError(3, `pr: git -C ${flags.clone} fetch origin failed: ${why}`);
+  }
+  try { git(['cat-file', '-e', `${head}^{commit}`]); } catch (e) { return 'WHOLE'; }
+  return head;
 }
 
 // WATCH_MAX_SECONDS is the default of --max-seconds; 0 means no limit. A measurement of the harness limit may change it.
@@ -738,6 +857,8 @@ const VERBS = {
   decide: cmdDecide,
   ready: cmdReady,
   post: cmdPost,
+  reply: cmdReply,
+  'delta-base': cmdDeltaBase,
   watch: cmdWatch,
 };
 

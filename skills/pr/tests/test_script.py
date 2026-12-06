@@ -4,6 +4,7 @@ Every test puts the fake gh (fakegh.py) first on PATH and works in temp dirs, so
 real gh or a real PR. The suite skips when node is not on PATH.
 """
 import datetime
+import hashlib
 import json
 import os
 import shutil
@@ -1196,6 +1197,356 @@ class WatchCommand(unittest.TestCase):
                 self.state_file.write_text(text, encoding='utf-8')
                 self.watch(10, code=3)
         self.assertEqual(self.watch_file.read_bytes(), before)
+
+
+def base_state(**fields):
+    """A state after round 1, with blocker thread 101 and nit thread 102 open."""
+    state = {
+        'version': 1,
+        'pr': {'owner': 'o', 'repo': 'r', 'number': 12, 'url': URL, 'author': 'builder'},
+        'me': 'reviewer',
+        'mode': {'confirm': False, 'html': False},
+        'config': {'domain': '', 'agents': 3, 'model': 'opus'},
+        'skill_dir': '/skills/pr',
+        'driver': {'session': 'sess-1', 'name': '', 'at': NOW},
+        'origin_session': 'sess-1',
+        'status': 'watching',
+        'reason': '',
+        'sampled': False,
+        'reviewed_head': HEAD,
+        'last_event_at': '2026-12-05T09:00:00Z',
+        'rounds': [{'n': 1, 'head': HEAD, 'started_at': '2026-12-05T08:00:00Z', 'delta_blockers': 0,
+                    'delta_sampled': False, 'review_id': 900, 'event': 'COMMENT',
+                    'posted_at': '2026-12-05T08:01:00Z'}],
+        'threads': [thread(101, 'blocker', 'open'), thread(102, 'nit', 'open')],
+        'replies': [], 'decisions': [],
+    }
+    state.update(fields)
+    return state
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+REPLY_URL = URL + '#discussion_r7001'
+# Built from code points, so that this file stays ASCII. The text holds what a shell or a gh -f field
+# would change: a leading @, quotes, $( ), a backslash, and non-ASCII letters.
+REPLY_TEXT = ('@builder the error is still dropped on the retry path.\n\n"$(rm -rf x)" `code` \\n '
+              + chr(0xe9) + chr(0x4e2d) + chr(0x1f600) + '\n')
+
+
+@unittest.skipUnless(NODE, 'node is not on PATH')
+class ReplyCommand(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / 'state'
+        self.dir.mkdir()
+        self.state_file = self.dir / 'state.json'
+        self.body_file = self.tmp / 'reply.txt'
+        self.body_file.write_bytes(REPLY_TEXT.encode('utf-8'))
+        self.write_state(base_state())
+        self.routes()
+
+    def routes(self, login='reviewer', comments='[]', first=()):
+        """Install the fake gh. `first` routes come before the default ones."""
+        answer = {'id': 7001, 'html_url': REPLY_URL, 'in_reply_to_id': 101, 'body': REPLY_TEXT}
+        self.gh_env = fakegh.install(self.tmp, [
+            *first,
+            {'match': '--method POST', 'stdout': json.dumps(answer)},
+            {'match': 'pulls/12/comments --paginate', 'stdout': comments},
+            {'match': 'api user', 'stdout': login + '\n'},
+        ])
+
+    def run_pr(self, *args, code=0, now=NOW):
+        env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CODE_SESSION_ID', 'MONET_PR_NOW')}
+        env.update(self.gh_env)
+        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': now})
+        proc = subprocess.run([NODE, str(SCRIPT), *args], capture_output=True, text=True, env=env,
+                              timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc
+
+    def reply(self, *extra, thread_id='101', code=0, now=NOW):
+        return self.run_pr('reply', '--dir', str(self.dir), '--thread', thread_id, '--body-file',
+                           str(self.body_file), *extra, code=code, now=now)
+
+    def state(self):
+        return json.loads(self.state_file.read_text(encoding='utf-8'))
+
+    def write_state(self, state):
+        self.state_file.write_text(json.dumps(state), encoding='utf-8')
+
+    def edit_state(self, **fields):
+        state = self.state()
+        state.update(fields)
+        self.write_state(state)
+
+    def posts(self):
+        return [c for c in fakegh.calls(self.tmp) if '--method' in c]
+
+    def pending(self, at='2026-12-05T09:30:00Z', text=REPLY_TEXT, tid=101):
+        return {'thread': tid, 'sha256': sha256(text), 'pending_at': at, 'id': None}
+
+    def comment(self, cid, body=REPLY_TEXT, login='reviewer', to=101, created='2026-12-05T09:31:00Z'):
+        return {'id': cid, 'user': {'login': login}, 'in_reply_to_id': to, 'body': body, 'created_at': created,
+                'html_url': f'{URL}#discussion_r{cid}'}
+
+    def test_reply_posts_the_file_bytes(self):
+        proc = self.reply()
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        calls = fakegh.calls(self.tmp)
+        self.assertEqual(calls[0], ['api', 'user', '--jq', '.login'])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][:4], ['api', '--method', 'POST', 'repos/o/r/pulls/12/comments/101/replies'])
+        self.assertEqual(calls[1][4], '--input')
+        self.assertEqual(len(calls[1]), 6)
+        # The JSON file that gh sends lives in the state dir, readable by its owner only.
+        sent = Path(calls[1][5])
+        self.assertEqual(sent.parent.resolve(), self.dir.resolve())
+        self.assertEqual(sent.stat().st_mode & 0o077, 0)
+        self.assertEqual(json.loads(sent.read_text(encoding='utf-8')), {'body': REPLY_TEXT})
+        state = self.state()
+        self.assertEqual(state['replies'], [{'thread': 101, 'sha256': sha256(REPLY_TEXT), 'pending_at': NOW,
+                                             'id': 7001}])
+        self.assertEqual(state['threads'], base_state()['threads'])
+        del state['replies']
+        expected = base_state()
+        del expected['replies']
+        self.assertEqual(state, expected)
+        self.assertEqual([p for p in self.dir.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_reply_checks_driver_confirm_and_identity(self):
+        cases = {
+            'another driver': ({'driver': {'session': 'sess-2', 'name': '', 'at': NOW}}, 'reviewer', 4, []),
+            'no driver': ({'driver': None}, 'reviewer', 4, []),
+            'no --confirmed under --confirm': ({'mode': {'confirm': True, 'html': False}}, 'reviewer', 7, []),
+            'another account': ({}, 'someone', 5, [['api', 'user', '--jq', '.login']]),
+        }
+        for name, (fields, login, code, calls) in cases.items():
+            with self.subTest(case=name):
+                self.write_state(base_state(**fields))
+                self.routes(login=login)
+                before = self.state()
+                proc = self.reply('--pushback', code=code)
+                if code == 7:
+                    self.assertEqual(proc.stdout, 'refused: --confirmed is missing under --confirm\n')
+                self.assertEqual(fakegh.calls(self.tmp), calls)
+                self.assertEqual(self.state(), before)
+        # Under --confirm, --confirmed lets the reply through.
+        self.write_state(base_state(mode={'confirm': True, 'html': False}))
+        self.routes()
+        self.reply('--confirmed')
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_second_pushback_is_refused(self):
+        threads = [dict(thread(101, 'blocker', 'pushed-back'), pushbacks=1), thread(102, 'nit', 'open')]
+        self.edit_state(threads=threads)
+        before = self.state()
+        proc = self.reply('--pushback', code=7)
+        self.assertEqual(proc.stdout, 'refused: pushback limit on thread 101\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state(), before)
+        # A reply that is no pushback, such as an answer to a direct question, still goes out.
+        self.reply()
+        self.assertEqual(len(self.posts()), 1)
+        thread_101 = self.state()['threads'][0]
+        self.assertEqual((thread_101['status'], thread_101['pushbacks']), ('pushed-back', 1))
+
+    def test_pushback_sets_the_thread(self):
+        proc = self.reply('--pushback')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        state = self.state()
+        self.assertEqual(state['threads'], [dict(thread(101, 'blocker', 'pushed-back'), pushbacks=1),
+                                            thread(102, 'nit', 'open')])
+        self.assertEqual([r['id'] for r in state['replies']], [7001])
+
+    def test_github_rejects_a_reply(self):
+        rejected = '{"message":"Validation Failed","errors":["parent comment not found"]}'
+        self.routes(first=[{'match': '--method POST', 'stdout': rejected, 'code': 1, 'once': True}])
+        proc = self.reply('--pushback', code=8)
+        self.assertIn('Validation Failed', proc.stdout)
+        state = self.state()
+        # The pending entry stays, and nothing is recorded as posted: no id, no pushback.
+        self.assertEqual(state['replies'], [self.pending(at=NOW)])
+        self.assertEqual(state['threads'], base_state()['threads'])
+        # The retry finds no such reply on GitHub, so it posts again, once.
+        proc = self.reply('--pushback', now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        self.assertEqual(len(self.posts()), 2)
+        self.assertIn(['api', 'repos/o/r/pulls/12/comments', '--paginate'], fakegh.calls(self.tmp))
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at=NOW), id=7001)])
+        self.assertEqual(state['threads'][0]['pushbacks'], 1)
+
+    def test_reply_needs_a_comment_id(self):
+        for answer in ({'html_url': REPLY_URL}, {'id': 'x'}, {'id': 0}):
+            with self.subTest(answer=answer):
+                self.write_state(base_state())
+                self.routes(first=[{'match': '--method POST', 'stdout': json.dumps(answer)}])
+                self.reply('--pushback', code=3)
+                state = self.state()
+                self.assertEqual(state['replies'], [self.pending(at=NOW)])
+                self.assertEqual(state['threads'], base_state()['threads'])
+        # An id with no html_url prints the URL of the comment built from the PR URL.
+        self.write_state(base_state())
+        self.routes(first=[{'match': '--method POST', 'stdout': '{"id": 7001}'}])
+        self.assertEqual(self.reply().stdout, f'replied {REPLY_URL} 7001\n')
+
+    def test_crashed_reply_is_adopted(self):
+        # The reply was sent at .700 of a second, and GitHub keeps whole seconds only. GitHub gives the
+        # body back with CRLF line ends and without the last newline.
+        self.edit_state(replies=[self.pending(at='2026-12-05T09:30:00.700Z')])
+        returned = REPLY_TEXT.rstrip('\n').replace('\n', '\r\n')
+        pages = [
+            [self.comment(6990, login='builder')],
+            [self.comment(6991, created='2026-12-05T09:30:00Z', body=returned)],
+        ]
+        self.routes(comments=''.join(json.dumps(page) for page in pages))
+        proc = self.reply('--pushback')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(fakegh.calls(self.tmp), [['api', 'user', '--jq', '.login'],
+                                                  ['api', 'repos/o/r/pulls/12/comments', '--paginate']])
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at='2026-12-05T09:30:00.700Z'), id=6991)])
+        self.assertEqual((state['threads'][0]['status'], state['threads'][0]['pushbacks']), ('pushed-back', 1))
+
+    def test_hand_written_reply_is_not_adopted(self):
+        # Review Focus 4: the owner answers on the thread by hand in the GitHub UI, with other text.
+        recorded = {'thread': 101, 'sha256': sha256(REPLY_TEXT), 'pending_at': '2026-12-05T09:00:00Z', 'id': 6000}
+        self.edit_state(replies=[recorded, self.pending()])
+        comments = [
+            self.comment(6000),  # an earlier reply with the same text, which the state records
+            self.comment(6001, body='Fine by me, ship it.'),  # the owner's own words
+            self.comment(6002, to=102),  # the same text on another thread
+            self.comment(6003, login='builder'),  # the same text by another user
+            self.comment(6004, created='2026-12-05T09:20:00Z'),  # the same text, long before the send
+            self.comment(6005, body=REPLY_TEXT + 'And one more thing.'),
+        ]
+        self.routes(comments=json.dumps(comments))
+        proc = self.reply()
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.state()['replies'], [recorded, dict(self.pending(), id=7001)])
+
+    def test_reply_to_an_unknown_thread(self):
+        before = self.state()
+        self.reply(thread_id='999', code=2)
+        self.reply(thread_id='x', code=2)
+        self.run_pr('reply', '--dir', str(self.dir), '--thread', '101', '--body-file', str(self.tmp / 'no.txt'),
+                    code=2)
+        self.run_pr('reply', '--dir', str(self.dir), '--thread', '101', code=2)
+        for content in (b'\xff\xfe', b''):
+            with self.subTest(content=content):
+                self.body_file.write_bytes(content)
+                self.reply(code=2)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+        self.assertEqual(self.state(), before)
+        self.body_file.write_bytes(REPLY_TEXT.encode('utf-8'))
+        self.state_file.unlink()
+        self.reply(code=2)
+        self.state_file.write_text('{"version": 2}', encoding='utf-8')
+        self.reply(code=3)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+
+
+def git_env():
+    """An env for git that reads no config of this machine and needs no identity from it."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update({'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
+                'GIT_AUTHOR_NAME': 'tester', 'GIT_AUTHOR_EMAIL': 'tester',
+                'GIT_COMMITTER_NAME': 'tester', 'GIT_COMMITTER_EMAIL': 'tester'})
+    return env
+
+
+@unittest.skipUnless(NODE, 'node is not on PATH')
+@unittest.skipUnless(shutil.which('git'), 'git is not on PATH')
+class DeltaBase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / 'state'
+        self.dir.mkdir()
+        self.state_file = self.dir / 'state.json'
+        self.remote = self.tmp / 'remote.git'
+        self.work = self.tmp / 'work'
+        self.clone = self.tmp / 'clone'
+        self.env = git_env()
+        self.git('-c', 'init.defaultBranch=main', 'init', '-q', '--bare', str(self.remote))
+        self.git('-c', 'init.defaultBranch=main', 'init', '-q', str(self.work))
+        self.git('-C', str(self.work), 'remote', 'add', 'origin', self.remote.as_uri())
+        self.base = self.commit('base')
+        self.git('-C', str(self.work), 'push', '-q', 'origin', 'main')
+
+    def git(self, *args, code=0):
+        proc = subprocess.run(['git', *args], capture_output=True, text=True, env=self.env, timeout=30,
+                              check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc.stdout.strip()
+
+    def commit(self, message):
+        self.git('-C', str(self.work), 'commit', '-q', '--allow-empty', '-m', message)
+        return self.git('-C', str(self.work), 'rev-parse', 'HEAD')
+
+    def do_clone(self):
+        # A file:// URL makes git use its transport, so the clone gets only the objects that a ref reaches.
+        self.git('clone', '-q', self.remote.as_uri(), str(self.clone))
+
+    def delta_base(self, reviewed_head, code=0):
+        self.state_file.write_text(json.dumps(base_state(reviewed_head=reviewed_head)), encoding='utf-8')
+        env = dict(self.env)
+        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': NOW})
+        proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir), '--clone', str(self.clone)],
+                              capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def has(self, sha):
+        return subprocess.run(['git', '-C', str(self.clone), 'cat-file', '-e', f'{sha}^{{commit}}'],
+                              capture_output=True, env=self.env, check=False).returncode == 0
+
+    def test_prints_the_reviewed_head(self):
+        self.do_clone()
+        reviewed = self.commit('reviewed')
+        self.git('-C', str(self.work), 'push', '-q', 'origin', 'main')
+        # The clone has not fetched the reviewed head yet: delta-base fetches it.
+        self.assertFalse(self.has(reviewed))
+        self.assertEqual(self.delta_base(reviewed), reviewed + '\n')
+        self.assertTrue(self.has(reviewed))
+
+    def test_force_push_gives_whole(self):
+        # Review Focus 2: the reviewed commit exists in no ref and was never fetched.
+        reviewed = self.commit('reviewed')
+        self.git('-C', str(self.work), 'push', '-q', 'origin', 'main')
+        self.git('-C', str(self.work), 'reset', '-q', '--hard', self.base)
+        self.commit('rewritten')
+        self.git('-C', str(self.work), 'push', '-q', '--force', 'origin', 'main')
+        self.do_clone()
+        self.assertFalse(self.has(reviewed))
+        self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
+        self.assertFalse(self.has(reviewed))
+
+    def test_no_reviewed_head_gives_whole(self):
+        self.do_clone()
+        self.assertEqual(self.delta_base(''), 'WHOLE\n')
+
+    def test_bad_input_and_failed_fetch(self):
+        self.do_clone()
+        # A reviewed head that is not a commit id is a broken state: git never sees it as an option.
+        self.assertEqual(self.delta_base('--upload-pack=touch x', code=3), '')
+        shutil.rmtree(self.remote)
+        self.assertEqual(self.delta_base(self.base, code=3), '')
+        self.state_file.unlink()
+        proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir), '--clone', str(self.clone)],
+                              capture_output=True, text=True, env=self.env, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 2)
+        proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir)],
+                              capture_output=True, text=True, env=self.env, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 2)
 
 
 if __name__ == '__main__':
