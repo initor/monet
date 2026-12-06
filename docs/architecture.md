@@ -78,13 +78,15 @@ The data dir holds only the user's own data:
 <data dir>/
   personas/          voice personas and the surface map personas.md
   handoffs/          handoff notes, only when the current dir is not writable
+  pr/                reviews that follow a PR: state, payloads, and reports
 ```
 
 - `personas/`: `distill-voice` writes a persona and its row in the roster of `personas.md`. It never writes the surface map, which the user edits by hand. `voice` reads them first, and it falls back to the copies that it bundles.
 - `handoffs/`: `handoff` writes here only as a fallback.
+- `pr/`: `pr` writes one dir per PR, and it reads the dir to resume a review.
 
 User data is not in the plugin dir, because Claude Code replaces the plugin cache on each update. It is not in `${CLAUDE_PLUGIN_DATA}` either, because Claude Code deletes that dir when the user uninstalls the plugin. A dir that the user owns keeps personas through an update, an uninstall, and a reinstall.
 
 ## Run scratch
 
-Six skills write run scratch under the target repo's `.planning/`: `gang`, `handoff`, `pr`, `review-local`, `teach`, and `visual-design`. The `source` skill writes each run to `.planning/source/<slug>/` in the folder where the owner starts the kickoff. The target repo is the one that the user works in, not this repo. Other output, such as a `paint` page or the `reviews.md` of `review-code`, goes where the user or the skill names it. Only user data goes to the data dir, and nothing writes inside the plugin dir.
+Five skills write run scratch under the target repo's `.planning/`: `gang`, `handoff`, `review-local`, `teach`, and `visual-design`. The `source` skill writes each run to `.planning/source/<slug>/` in the folder where the owner starts the kickoff. The target repo is the one that the user works in, not this repo. Other output, such as a `paint` page or the `reviews.md` of `review-code`, goes where the user or the skill names it. Only user data goes to the data dir, and nothing writes inside the plugin dir.

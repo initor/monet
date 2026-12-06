@@ -10,7 +10,7 @@ import skillkit
 SKILL = Path(__file__).resolve().parent.parent
 REPO = SKILL.parent.parent
 SKILL_MD = SKILL / 'SKILL.md'
-WRAPPER_TOOLS = ['Read', 'Bash', 'Glob', 'Grep', 'Agent', 'AskUserQuestion']
+WRAPPER_TOOLS = ['Read', 'Write', 'Bash', 'Glob', 'Grep', 'Agent', 'AskUserQuestion']
 # Built so that this file does not hold the words it scans for.
 PRIVATE = re.compile(r'git-[s]hip|[W]ayne|[w]awen|~/[.]claude')
 
@@ -31,53 +31,158 @@ class PrPort(unittest.TestCase):
         self.skill = skillkit.read_skill(SKILL_MD)
         self.text = SKILL_MD.read_text(encoding='utf-8')
 
+    def step(self, heading):
+        return section(self.skill.body, heading)
+
     def test_frontmatter_folds_command(self):
         meta = self.skill.frontmatter
         self.assertEqual(meta['name'], 'pr')
         self.assertEqual(meta['argument-hint'],
-                         '<pr-url> [--html] [--domain <expertise>] [--agents <N>] [--model <model>]')
-        args = section(self.skill.body, 'Arguments')
-        for needle in ('$ARGUMENTS', 'PR URL', '`--html`', '`--domain <expertise>`', '`--agents <N>`',
-                       '`--model <model>`', '`agent_model`', 'Default: `opus`.'):
+                         '<pr-url> [--html] [--confirm] [--domain <expertise>] [--agents <N>] [--model <model>]')
+        self.assertLessEqual(len(meta['description']), 500)
+        args = self.step('Arguments')
+        for needle in ('$ARGUMENTS', 'PR URL', '`--html`', '`--confirm`', '`--domain <expertise>`',
+                       '`--agents <N>`', '`--model <model>`', '`agent_model`', 'Default: `opus`.'):
             self.assertIn(needle, args)
         self.assertEqual(git('ls-files', 'import/skills/pr', 'import/commands/monet/pr.md'), '')
+
+    def test_headings(self):
+        headings = re.findall(r'(?m)^## (Step \d+: .*)$', self.skill.body)
+        self.assertEqual(headings, [
+            'Step 1: Parse PR input',
+            'Step 2: Set the review configuration',
+            'Step 3: Clone the PR and open the state',
+            'Step 4: Collect the diff and assign files to agents',
+            'Step 5: Spawn N parallel review sub-agents',
+            'Step 6: Format review comments',
+            'Step 7: Check each blocker',
+            'Step 8: Choose the event and build the payload',
+            'Step 9: Report',
+            'Step 10: Post',
+        ])
+
+    def test_script_and_dir_are_named_in_arguments(self):
+        args = self.step('Arguments')
+        self.assertIn('`<pr>` is `node "${CLAUDE_SKILL_DIR}/scripts/pr.mjs"`.', args)
+        self.assertIn('`<dir>` is the output of `<pr> dir --url <pr-url> --data-dir ${user_config.data_dir}`.', args)
 
     def test_voice_loaded_by_skill_tool(self):
         self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill'])
         voice = section(self.skill.body, 'Voice')
         self.assertIn('Before drafting in Step 6, load `monet:voice` with the Skill tool, '
                       'with `--no-ste` in the Skill args', voice)
-        # Voice loads before the Step 6 drafting, and nothing names voice by path or maps its variables.
+        # Voice loads before the Step 6 drafting, and nothing names voice by path.
         self.assertLess(self.skill.body.index('## Voice'), self.skill.body.index('## Step 6'))
-        self.assertNotRegex(self.text, r'voice/SKILL\.md|skills/voice|CLAUDE_SKILL_DIR')
+        self.assertNotRegex(self.text, r'voice/SKILL\.md|skills/voice')
 
     def test_paints_by_name(self):
-        step = section(self.skill.body, 'Step 7: Visualize with monet:paint, only with --html')
-        self.assertIn('Skip this step unless `--html` was given.', step)
-        self.assertIn('Invoke `monet:paint` via the Skill tool', step)
+        step = self.step('Step 9: Report')
+        self.assertIn('invoke `monet:paint`', step)
+        self.assertIn('`<dir>/report/`', step)
         self.assertNotRegex(self.text, r'paint/SKILL\.md')
+        self.assertNotRegex(self.text, r'(?m)^## Step 7: Visualize')
 
     def test_asks_no_setup_question(self):
-        step = section(self.skill.body, 'Step 2: Gather review configuration')
+        step = self.step('Step 2: Set the review configuration')
         self.assertNotIn('AskUserQuestion', step)
         self.assertIn('Without `--agents`, use 3.', step)
-        diff = section(self.skill.body, 'Step 4: Collect the diff and assign files to agents')
+        diff = self.step('Step 4: Collect the diff and assign files to agents')
         self.assertIn('If `domain` is not set, derive it now from the languages and paths of the diff, '
                       'and say which one you chose.', diff)
 
+    def test_permission_notice(self):
+        step = self.step('Step 2: Set the review configuration')
+        self.assertIn('Later rounds run with no one present, so allow these commands now, for example with '
+                      '/permissions: the `gh api` writes to this PR, `claude --bg`, `claude agents`, and '
+                      '`claude stop`.', step)
+        self.assertIn('Do not wait for an answer.', step)
+
+    def test_always_clones(self):
+        step = self.step('Step 3: Clone the PR and open the state')
+        self.assertIn("Always work in the keyed temp clone, also when the current dir is the PR's repo: "
+                      "never run `gh pr checkout` in the user's working tree.", step)
+        self.assertNotIn('CURRENT_REPO', self.text)
+        self.assertIn('<pr> init --dir <dir> --url <pr-url> --skill-dir "${CLAUDE_SKILL_DIR}"', step)
+        for flag in ('--confirm', '--html', '--domain', '--agents', '--model'):
+            self.assertIn(flag, step)
+
+    def test_state_is_marked_in_step_4(self):
+        step = self.step('Step 4: Collect the diff and assign files to agents')
+        self.assertIn('<pr> set --dir <dir> --sampled true', step)
+        self.assertIn('<pr> set --dir <dir> --domain "<domain>"', step)
+
     def test_drafts_show_in_the_chat(self):
-        step = section(self.skill.body, 'Step 8: Present summary and wait for "post all"')
+        step = self.step('Step 9: Report')
         self.assertIn('List every `draft_comment` in the chat, grouped by severity, each with its file and line.',
                       step)
 
-    def test_output_dir_is_made_in_step_3(self):
-        self.assertIn('mkdir -p "$OUT"', section(self.skill.body, 'Step 3: Checkout and gather PR metadata'))
-        self.assertNotIn('mkdir -p "$OUT"',
-                         section(self.skill.body, 'Step 7: Visualize with monet:paint, only with --html'))
+    def test_blocker_check(self):
+        step = self.step('Step 7: Check each blocker')
+        self.assertIn('For each blocker, dispatch one agent that gets only that finding and the code, '
+                      'and that answers confirmed or refuted.', step)
+        self.assertIn('A blocker with no verdict is tried once more. Then it is not posted: '
+                      'list it for the owner as unverified.', step)
+        self.assertRegex(step, r'refuted blocker is dropped')
+
+    def test_event_table(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        rows = (r'\| No finding \| `APPROVE`, with the encouraging body \|',
+                r'\| Nits only \| `APPROVE` that carries the nits, with the encouraging body \|',
+                r'\| A blocker or a suggestion \| One `COMMENT` review with every comment \|',
+                r'\| Any result, when approval is not allowed \| One `COMMENT` review, never `APPROVE` \|')
+        for row in rows:
+            with self.subTest(row=row):
+                self.assertRegex(step, row)
+        self.assertIn('<pr> ready --dir <dir>', step)
+        self.assertIn('At most 15 comments', step)
+
+    def test_body_rule(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('The body is one or two sentences under the Voice rules. It names one specific thing '
+                      'that the diff does well, and it is never a bare "lgtm".', step)
+        self.assertRegex(step, r'too large to read whole')
+
+    def test_payload_shape_matches_the_script(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('`<dir>/payload.json`', step)
+        self.assertIn('`python3` and `json.dumps`', step)
+        for key in ('"review"', '"commit_id"', '"event"', '"comments"', '"meta"', '"severity"'):
+            self.assertIn(key, step)
+        for word in ('blocker', 'suggestion', 'nit'):
+            self.assertIn(f'`{word}`', step)
+
+    def test_post_goes_through_the_script(self):
+        step = self.step('Step 10: Post')
+        self.assertIn('<pr> post --dir <dir> --payload <dir>/payload.json', step)
+        self.assertIn('With `--confirm`, post only after the user\'s reply is an explicit "post all", '
+                      'and pass `--confirmed` only then.', step)
+        for code in '45678':
+            with self.subTest(code=code):
+                self.assertRegex(step, r'\| ' + code + r' \|')
+        self.assertIn('review the new commits first, anchor each comment again, and build the payload again',
+                      step)
+        self.assertRegex(step, r'(?i)posted')
+
+    def test_constraints(self):
+        body = self.step('Constraints')
+        self.assertIn('Never post any way other than `<pr> post`.', body)
+        self.assertIn('Never use `REQUEST_CHANGES`, never merge, never push to the PR branch, '
+                      'and never resolve a thread.', body)
+        for rule in ('test files', 'formatter', 'too large', "Don't invent issues"):
+            self.assertIn(rule, body)
+
+    def test_no_old_gate(self):
+        self.assertNotRegex(self.text, r'[Nn]ever approve|Posts nothing until|NEVER post before')
 
     def test_user_config_fallbacks(self):
-        self.assertNotIn('${user_config', self.text)
         self.assertEqual(skillkit.missing_fallbacks(self.skill.body), [])
+        self.assertEqual(self.text.count('${user_config.data_dir}'), 1)
+
+    def test_script_paths_resolve(self):
+        refs = {path for var, path, _ in skillkit.path_refs(self.text) if var == 'CLAUDE_SKILL_DIR'}
+        self.assertIn('scripts/pr.mjs', refs)
+        for path in refs:
+            self.assertTrue((SKILL / path).is_file(), path)
 
     def test_names_no_other_skill_md(self):
         self.assertEqual(skillkit.skill_md_refs(self.text, 'pr'), [])

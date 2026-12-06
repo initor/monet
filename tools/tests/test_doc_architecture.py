@@ -153,7 +153,7 @@ class ArchitectureDoc(unittest.TestCase):
     def test_data_dir_section(self):
         body = section(doc_text(), "data dir")
         layout = FENCE.search(body).group(1)
-        for dir_name in ("personas/", "handoffs/"):
+        for dir_name in ("personas/", "handoffs/", "pr/"):
             with self.subTest(layout=dir_name):
                 self.assertRegex(layout, r"(?m)^\s+" + re.escape(dir_name))
         self.assertNotIn("interview", body)
@@ -164,6 +164,10 @@ class ArchitectureDoc(unittest.TestCase):
                 self.assertIn(dir_name, items)
                 self.assertIn(f"`{writes}` writes", items[dir_name])
                 self.assertIn(f"`{reads}` reads", items[dir_name])
+        with self.subTest(item="pr/"):
+            self.assertIn("pr/", items)
+            self.assertIn("`pr` writes", items["pr/"])
+            self.assertIn("it reads", items["pr/"])
         self.assertSentence(body, [r"not in the plugin dir",
                                    r"replaces the plugin cache on each update"])
         self.assertSentence(body, [r"not in `\$\{CLAUDE_PLUGIN_DATA\}`",
@@ -173,7 +177,7 @@ class ArchitectureDoc(unittest.TestCase):
         body = section(doc_text(), "Run scratch")
         line = [s for s in sentences(body) if "`.planning/`" in s]
         self.assertTrue(line, "no sentence names `.planning/`")
-        for name in ("gang", "handoff", "pr", "review-local", "teach",
+        for name in ("gang", "handoff", "review-local", "teach",
                      "visual-design"):
             with self.subTest(skill=name):
                 self.assertIn(f"`{name}`", line[0])

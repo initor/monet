@@ -12,6 +12,8 @@ This file lists the notable changes to monet in each release. The format follows
 ### Changed
 
 - `/monet:pr` makes the HTML report only with `--html`. It no longer asks for the domain or the agent count: it derives the domain from the diff and uses 3 agents.
+- `/monet:pr` posts its review with no confirmation. It approves, with a short encouraging line, when the review finds nothing or only nits, and it posts one `COMMENT` review otherwise. `--confirm` brings back the wait for "post all". It never approves a diff that it sampled, a draft, or the user's own PR. A second agent checks each blocker before the post.
+- `/monet:pr` always works in a temp clone, and it keeps its state under `<data dir>/pr/`.
 
 ### Fixed
 
