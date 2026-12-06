@@ -4,12 +4,13 @@ Every test puts the fake gh (fakegh.py) first on PATH and works in temp dirs, so
 real gh or a real PR. The suite skips when node is not on PATH.
 """
 import datetime
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
-import time
+import threading
 import unittest
 from pathlib import Path
 
@@ -1005,7 +1006,8 @@ class WatchCommand(unittest.TestCase):
         self.answer(head='beef99')
         self.assertEqual(self.watch(10), 'PENDING\n')
         failures = [
-            {'match': 'api graphql', 'stdout': '', 'code': 1},
+            # A body that parses as a good answer: only the exit code tells that the call failed.
+            {'match': 'api graphql', 'stdout': gql(head='cafe77'), 'code': 1},
             {'match': 'api graphql', 'stdout': ''},
             {'match': 'api graphql', 'stdout': json.dumps({'errors': [{'message': 'API rate limit exceeded'}],
                                                            'data': json.loads(gql(head='cafe77'))['data']})},
@@ -1084,12 +1086,47 @@ class WatchCommand(unittest.TestCase):
         self.assertEqual(self.watch(week), 'DEADLINE\n')
         self.assertEqual(self.watch(week, once=False, poll='0.05'), 'DEADLINE\n')
         self.assertEqual((self.watch_file.read_bytes(), self.state_file.read_bytes()), before)
-        # Pending lines hold the deadline off, also when the poll fails.
+
+    def test_deadline_ends_a_watch_with_pending_lines_when_gh_fails(self):
+        week = 7 * 24 * 3600
+        self.baseline()
         self.answer(head='beef99')
         self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.state()['last_event_at'], at(10))
         self.answer({'match': 'api graphql', 'stdout': '', 'code': 1})
-        self.edit_state(last_event_at=NOW)
-        self.assertEqual(self.watch(week + 10), 'PENDING\n')
+        before = (self.watch_file.read_bytes(), self.state_file.read_bytes())
+        self.assertEqual(self.watch(week + 9), 'PENDING\n')
+        self.assertFalse(self.log_file.exists())
+        # 7 days after the last event, the pending lines come out with DEADLINE, and the log gets them.
+        self.assertEqual(self.watch(week + 10), f'HEAD {HEAD} beef99\nDEADLINE\n')
+        self.assertEqual(self.log_file.read_text(encoding='utf-8'), f'{at(week + 10)} HEAD {HEAD} beef99\n')
+        # A failed poll changes nothing in watch.json or state.json.
+        self.assertEqual((self.watch_file.read_bytes(), self.state_file.read_bytes()), before)
+        # Without --once the run ends the same way, so --max-seconds 0 does not run for ever.
+        self.log_file.unlink()
+        self.assertEqual(self.watch(week + 10, once=False, poll='0.05'), f'HEAD {HEAD} beef99\nDEADLINE\n')
+        # With a working poll, the pending lines settle after the quiet time, as before.
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(week + 10), f'HEAD {HEAD} beef99\n')
+
+    def test_bad_last_event_at_exits_3(self):
+        self.baseline()
+        before = self.watch_file.read_bytes()
+        for value in ('soon', '', None, 5, ['2026-12-05T10:00:00Z']):
+            with self.subTest(value=value):
+                self.edit_state(last_event_at=value)
+                state = self.state_file.read_bytes()
+                proc = subprocess.run([NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), '--max-seconds', '0'],
+                                      capture_output=True, text=True, env=dict(self.env(), MONET_PR_NOW=at(10)),
+                                      timeout=30, check=False)
+                self.assertEqual((proc.returncode, proc.stdout), (3, ''))
+                self.assertIn('last_event_at', proc.stderr)
+                self.assertEqual((self.watch_file.read_bytes(), self.state_file.read_bytes()), (before, state))
+        state = self.state()
+        del state['last_event_at']
+        self.write_state(state)
+        self.watch(10, code=3)
+        self.assertEqual(len(self.graphql_calls()), 1)
 
     def test_deadline_after_seven_days(self):
         week = 7 * 24 * 3600
@@ -1144,10 +1181,12 @@ class WatchCommand(unittest.TestCase):
     def test_max_seconds_prints_expired(self):
         self.baseline()
         self.answer(head='beef99')
-        start = time.monotonic()
-        self.assertEqual(self.watch(10, '--max-seconds', '0.2', once=False, poll='0.05'), 'EXPIRED\n')
-        self.assertLess(time.monotonic() - start, 10)
-        self.assertGreaterEqual(len(self.graphql_calls()), 1)
+        # The next sleep of 30 s would pass --max-seconds 20, so the run ends after one poll, with no sleep.
+        env = dict(self.env(poll='30'), MONET_PR_NOW=at(10), MONET_PR_TRACE_SLEEP='1')
+        proc = subprocess.run([NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), '--max-seconds', '20'],
+                              capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, 'EXPIRED\n', ''))
+        self.assertEqual(len(self.graphql_calls()), 1)
         # The pending line stays for the next run.
         self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'],
                          [f'HEAD {HEAD} beef99'])
@@ -1155,30 +1194,39 @@ class WatchCommand(unittest.TestCase):
         self.assertEqual(self.watch(700, '--max-seconds', '5', once=False, poll='0.05'), f'HEAD {HEAD} beef99\n')
 
     def test_poll_interval_follows_the_last_event(self):
-        # The run ends with EXPIRED, at once, when the next sleep would pass --max-seconds. So a run
-        # that is still alive after a moment is asleep with a sleep shorter than --max-seconds.
-        def alive(seconds, max_seconds):
-            env = self.env()
-            env['MONET_PR_NOW'] = at(seconds)
+        # With MONET_PR_TRACE_SLEEP set, the run writes the sleep it chose to stderr before it sleeps. A
+        # run whose next sleep would pass --max-seconds ends with EXPIRED instead, and sleeps not at all.
+        def chosen_sleep(seconds, max_seconds):
+            env = dict(self.env(), MONET_PR_NOW=at(seconds), MONET_PR_TRACE_SLEEP='1')
             proc = subprocess.Popen([NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), '--max-seconds',
-                                     max_seconds], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                                     max_seconds], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=env)
+            # A run that hangs is killed, so that a fault fails the test and never stalls it.
+            guard = threading.Timer(25, proc.kill)
+            guard.start()
             try:
-                out, err = proc.communicate(timeout=1.5)
-            except subprocess.TimeoutExpired:
+                line = proc.stderr.readline()
+                if line:
+                    return line
+                out, err = proc.communicate()
+                self.assertEqual((proc.returncode, out, err), (0, 'EXPIRED\n', ''))
+                return 'EXPIRED'
+            finally:
+                guard.cancel()
                 proc.kill()
                 proc.communicate()
-                return True
-            self.assertEqual((proc.returncode, out, err), (0, b'EXPIRED\n', b''))
-            return False
 
         self.baseline()
         day = 24 * 3600
         # Under 24 hours after the last event, the sleep is 120 s.
-        self.assertFalse(alive(day - 1, '119'))
-        self.assertTrue(alive(day - 1, '121'))
+        self.assertEqual(chosen_sleep(day - 1, '119'), 'EXPIRED')
+        self.assertEqual(chosen_sleep(day - 1, '121'), 'sleep 120\n')
         # After that, it is 600 s.
-        self.assertFalse(alive(day, '599'))
-        self.assertTrue(alive(day, '601'))
+        self.assertEqual(chosen_sleep(day, '599'), 'EXPIRED')
+        self.assertEqual(chosen_sleep(day, '601'), 'sleep 600\n')
+        # MONET_PR_POLL_SECONDS only replaces the sleep.
+        self.gh_env['MONET_PR_POLL_SECONDS'] = '7'
+        self.assertEqual(chosen_sleep(day, '601'), 'sleep 7\n')
 
     def test_watch_refuses_bad_input(self):
         self.baseline()
@@ -1196,6 +1244,500 @@ class WatchCommand(unittest.TestCase):
                 self.state_file.write_text(text, encoding='utf-8')
                 self.watch(10, code=3)
         self.assertEqual(self.watch_file.read_bytes(), before)
+
+
+def base_state(**fields):
+    """A state after round 1, with blocker thread 101 and nit thread 102 open."""
+    state = {
+        'version': 1,
+        'pr': {'owner': 'o', 'repo': 'r', 'number': 12, 'url': URL, 'author': 'builder'},
+        'me': 'reviewer',
+        'mode': {'confirm': False, 'html': False},
+        'config': {'domain': '', 'agents': 3, 'model': 'opus'},
+        'skill_dir': '/skills/pr',
+        'driver': {'session': 'sess-1', 'name': '', 'at': NOW},
+        'origin_session': 'sess-1',
+        'status': 'watching',
+        'reason': '',
+        'sampled': False,
+        'reviewed_head': HEAD,
+        'last_event_at': '2026-12-05T09:00:00Z',
+        'rounds': [{'n': 1, 'head': HEAD, 'started_at': '2026-12-05T08:00:00Z', 'delta_blockers': 0,
+                    'delta_sampled': False, 'review_id': 900, 'event': 'COMMENT',
+                    'posted_at': '2026-12-05T08:01:00Z'}],
+        'threads': [thread(101, 'blocker', 'open'), thread(102, 'nit', 'open')],
+        'replies': [], 'decisions': [],
+    }
+    state.update(fields)
+    return state
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+REPLY_URL = URL + '#discussion_r7001'
+# Built from code points, so that this file stays ASCII. The text holds what a shell or a gh -f field
+# would change: a leading @, quotes, $( ), a backslash, and non-ASCII letters.
+REPLY_TEXT = ('@builder the error is still dropped on the retry path.\n\n"$(rm -rf x)" `code` \\n '
+              + chr(0xe9) + chr(0x4e2d) + chr(0x1f600) + '\n')
+OTHER_TEXT = 'On second thought: the retry path also needs a test.\n'
+
+
+@unittest.skipUnless(NODE, 'node is not on PATH')
+class ReplyCommand(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / 'state'
+        self.dir.mkdir()
+        self.state_file = self.dir / 'state.json'
+        self.body_file = self.tmp / 'reply.txt'
+        self.body_file.write_bytes(REPLY_TEXT.encode('utf-8'))
+        self.write_state(base_state())
+        self.routes()
+
+    def routes(self, login='reviewer', comments='[]', first=()):
+        """Install the fake gh. `first` routes come before the default ones."""
+        answer = {'id': 7001, 'html_url': REPLY_URL, 'in_reply_to_id': 101, 'body': REPLY_TEXT}
+        self.gh_env = fakegh.install(self.tmp, [
+            *first,
+            {'match': '--method POST', 'stdout': json.dumps(answer)},
+            {'match': 'pulls/12/comments --paginate', 'stdout': comments},
+            {'match': 'api user', 'stdout': login + '\n'},
+        ])
+
+    def run_pr(self, *args, code=0, now=NOW):
+        env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CODE_SESSION_ID', 'MONET_PR_NOW')}
+        env.update(self.gh_env)
+        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': now})
+        proc = subprocess.run([NODE, str(SCRIPT), *args], capture_output=True, text=True, env=env,
+                              timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc
+
+    def reply(self, *extra, thread_id='101', code=0, now=NOW):
+        return self.run_pr('reply', '--dir', str(self.dir), '--thread', thread_id, '--body-file',
+                           str(self.body_file), *extra, code=code, now=now)
+
+    def state(self):
+        return json.loads(self.state_file.read_text(encoding='utf-8'))
+
+    def write_state(self, state):
+        self.state_file.write_text(json.dumps(state), encoding='utf-8')
+
+    def edit_state(self, **fields):
+        state = self.state()
+        state.update(fields)
+        self.write_state(state)
+
+    def posts(self):
+        return [c for c in fakegh.calls(self.tmp) if '--method' in c]
+
+    def pending(self, at='2026-12-05T09:30:00Z', text=REPLY_TEXT, tid=101):
+        return {'thread': tid, 'sha256': sha256(text), 'pending_at': at, 'id': None}
+
+    def comment(self, cid, body=REPLY_TEXT, login='reviewer', to=101, created='2026-12-05T09:31:00Z'):
+        return {'id': cid, 'user': {'login': login}, 'in_reply_to_id': to, 'body': body, 'created_at': created,
+                'html_url': f'{URL}#discussion_r{cid}'}
+
+    def test_reply_posts_the_file_bytes(self):
+        proc = self.reply()
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        calls = fakegh.calls(self.tmp)
+        self.assertEqual(calls[0], ['api', 'user', '--jq', '.login'])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][:4], ['api', '--method', 'POST', 'repos/o/r/pulls/12/comments/101/replies'])
+        self.assertEqual(calls[1][4], '--input')
+        self.assertEqual(len(calls[1]), 6)
+        # The JSON file that gh sends lives in the state dir, readable by its owner only.
+        sent = Path(calls[1][5])
+        self.assertEqual(sent.parent.resolve(), self.dir.resolve())
+        self.assertEqual(sent.stat().st_mode & 0o077, 0)
+        self.assertEqual(json.loads(sent.read_text(encoding='utf-8')), {'body': REPLY_TEXT})
+        state = self.state()
+        self.assertEqual(state['replies'], [{'thread': 101, 'sha256': sha256(REPLY_TEXT), 'pending_at': NOW,
+                                             'id': 7001}])
+        self.assertEqual(state['threads'], base_state()['threads'])
+        del state['replies']
+        expected = base_state()
+        del expected['replies']
+        self.assertEqual(state, expected)
+        self.assertEqual([p for p in self.dir.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_reply_checks_driver_confirm_and_identity(self):
+        cases = {
+            'another driver': ({'driver': {'session': 'sess-2', 'name': '', 'at': NOW}}, 'reviewer', 4, []),
+            'no driver': ({'driver': None}, 'reviewer', 4, []),
+            'no --confirmed under --confirm': ({'mode': {'confirm': True, 'html': False}}, 'reviewer', 7, []),
+            'another account': ({}, 'someone', 5, [['api', 'user', '--jq', '.login']]),
+        }
+        for name, (fields, login, code, calls) in cases.items():
+            with self.subTest(case=name):
+                self.write_state(base_state(**fields))
+                self.routes(login=login)
+                before = self.state()
+                proc = self.reply('--pushback', code=code)
+                if code == 7:
+                    self.assertEqual(proc.stdout, 'refused: --confirmed is missing under --confirm\n')
+                self.assertEqual(fakegh.calls(self.tmp), calls)
+                self.assertEqual(self.state(), before)
+        # Under --confirm, --confirmed lets the reply through.
+        self.write_state(base_state(mode={'confirm': True, 'html': False}))
+        self.routes()
+        self.reply('--confirmed')
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_second_pushback_is_refused(self):
+        threads = [dict(thread(101, 'blocker', 'pushed-back'), pushbacks=1), thread(102, 'nit', 'open')]
+        self.edit_state(threads=threads)
+        before = self.state()
+        proc = self.reply('--pushback', code=7)
+        self.assertEqual(proc.stdout, 'refused: pushback limit on thread 101\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state(), before)
+        # A reply that is no pushback, such as an answer to a direct question, still goes out.
+        self.reply()
+        self.assertEqual(len(self.posts()), 1)
+        thread_101 = self.state()['threads'][0]
+        self.assertEqual((thread_101['status'], thread_101['pushbacks']), ('pushed-back', 1))
+
+    def test_pushback_sets_the_thread(self):
+        proc = self.reply('--pushback')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        state = self.state()
+        self.assertEqual(state['threads'], [dict(thread(101, 'blocker', 'pushed-back'), pushbacks=1),
+                                            thread(102, 'nit', 'open')])
+        self.assertEqual([r['id'] for r in state['replies']], [7001])
+
+    def test_github_rejects_a_reply(self):
+        rejected = '{"message":"Validation Failed","errors":["parent comment not found"]}'
+        self.routes(first=[{'match': '--method POST', 'stdout': rejected, 'code': 1, 'once': True}])
+        proc = self.reply('--pushback', code=8)
+        self.assertIn('Validation Failed', proc.stdout)
+        state = self.state()
+        # The pending entry stays, and nothing is recorded as posted: no id, no pushback.
+        self.assertEqual(state['replies'], [self.pending(at=NOW)])
+        self.assertEqual(state['threads'], base_state()['threads'])
+        # The retry finds no such reply on GitHub, so it posts again, once.
+        proc = self.reply('--pushback', now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        self.assertEqual(len(self.posts()), 2)
+        self.assertIn(['api', 'repos/o/r/pulls/12/comments', '--paginate'], fakegh.calls(self.tmp))
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at=NOW), id=7001)])
+        self.assertEqual(state['threads'][0]['pushbacks'], 1)
+
+    def test_reply_needs_a_comment_id(self):
+        for answer in ({'html_url': REPLY_URL}, {'id': 'x'}, {'id': 0}):
+            with self.subTest(answer=answer):
+                self.write_state(base_state())
+                self.routes(first=[{'match': '--method POST', 'stdout': json.dumps(answer)}])
+                self.reply('--pushback', code=3)
+                state = self.state()
+                self.assertEqual(state['replies'], [self.pending(at=NOW)])
+                self.assertEqual(state['threads'], base_state()['threads'])
+        # An id with no html_url prints the URL of the comment built from the PR URL.
+        self.write_state(base_state())
+        self.routes(first=[{'match': '--method POST', 'stdout': '{"id": 7001}'}])
+        self.assertEqual(self.reply().stdout, f'replied {REPLY_URL} 7001\n')
+
+    def test_crashed_reply_is_adopted(self):
+        # The reply was sent at .700 of a second, and GitHub keeps whole seconds only. GitHub gives the
+        # body back with CRLF line ends and without the last newline.
+        self.edit_state(replies=[self.pending(at='2026-12-05T09:30:00.700Z')])
+        returned = REPLY_TEXT.rstrip('\n').replace('\n', '\r\n')
+        pages = [
+            [self.comment(6990, login='builder')],
+            [self.comment(6991, created='2026-12-05T09:30:00Z', body=returned)],
+        ]
+        self.routes(comments=''.join(json.dumps(page) for page in pages))
+        proc = self.reply('--pushback')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(fakegh.calls(self.tmp), [['api', 'user', '--jq', '.login'],
+                                                  ['api', 'repos/o/r/pulls/12/comments', '--paginate']])
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at='2026-12-05T09:30:00.700Z'), id=6991)])
+        # The entry has no sidecar (it is from before the sidecar), so it reads as no pushback, whatever
+        # the flag of this run.
+        self.assertEqual(state['threads'], base_state()['threads'])
+
+    def test_hand_written_reply_is_not_adopted(self):
+        # Review Focus 4: the owner answers on the thread by hand in the GitHub UI, with other text.
+        recorded = {'thread': 101, 'sha256': sha256(REPLY_TEXT), 'pending_at': '2026-12-05T09:00:00Z', 'id': 6000}
+        self.edit_state(replies=[recorded, self.pending()])
+        comments = [
+            self.comment(6000),  # an earlier reply with the same text, which the state records
+            self.comment(6001, body='Fine by me, ship it.'),  # the owner's own words
+            self.comment(6002, to=102),  # the same text on another thread
+            self.comment(6003, login='builder'),  # the same text by another user
+            self.comment(6004, created='2026-12-05T09:20:00Z'),  # the same text, long before the send
+            self.comment(6005, body=REPLY_TEXT + 'And one more thing.'),
+        ]
+        self.routes(comments=json.dumps(comments))
+        proc = self.reply()
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.state()['replies'], [recorded, dict(self.pending(), id=7001)])
+
+    def first_send_fails(self, *extra):
+        """Send REPLY_TEXT on thread 101 at NOW, with a POST that fails, so that its entry stays pending.
+        Then the body file holds OTHER_TEXT, the text of the retry."""
+        self.routes(first=[{'match': '--method POST', 'stdout': '{"message":"Bad Gateway"}', 'code': 1}])
+        self.reply(*extra, code=8)
+        self.assertEqual(self.state()['replies'], [self.pending(at=NOW)])
+        self.body_file.write_bytes(OTHER_TEXT.encode('utf-8'))
+
+    def test_changed_retry_adopts_the_reply_that_arrived(self):
+        self.first_send_fails()
+        # The first send did reach GitHub, which gives the body back with CRLF and no last newline. It is
+        # the newest comment of the thread.
+        returned = REPLY_TEXT.rstrip('\n').replace('\n', '\r\n')
+        self.routes(comments=json.dumps([self.comment(5900, login='builder', created='2026-12-05T09:50:00Z'),
+                                         self.comment(6991, body=returned, created=NOW),
+                                         self.comment(6999, to=102, login='builder', created=NOW)]))
+        proc = self.reply('--pushback', now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at=NOW), id=6991)])
+        # The reply that was sent was no pushback, so the --pushback of this run counts nothing.
+        self.assertEqual(state['threads'], base_state()['threads'])
+
+    def test_changed_retry_posts_when_the_first_send_never_arrived(self):
+        self.first_send_fails()
+        self.routes(comments=json.dumps([self.comment(5900, login='builder', created='2026-12-05T09:50:00Z')]))
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        (post,) = self.posts()
+        self.assertEqual(json.loads(Path(post[5]).read_text(encoding='utf-8')), {'body': OTHER_TEXT})
+        self.assertEqual(self.state()['replies'], [
+            {'thread': 101, 'sha256': sha256(OTHER_TEXT), 'pending_at': '2026-12-05T10:05:00Z', 'id': 7001}])
+
+    def test_new_reply_after_a_newer_comment_is_posted(self):
+        self.first_send_fails()
+        # The author answered the first reply, so the new text answers a new state of the thread.
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        (post,) = self.posts()
+        self.assertEqual(json.loads(Path(post[5]).read_text(encoding='utf-8')), {'body': OTHER_TEXT})
+        self.assertEqual(self.state()['replies'], [
+            dict(self.pending(at=NOW), id=6991),
+            {'thread': 101, 'sha256': sha256(OTHER_TEXT), 'pending_at': '2026-12-05T10:05:00Z', 'id': 7001}])
+
+    def test_same_text_retry_adopts_after_a_newer_comment(self):
+        # A retry with the text that was sent keeps its behavior: it adopts, and never posts that text twice.
+        self.first_send_fails()
+        self.body_file.write_bytes(REPLY_TEXT.encode('utf-8'))
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state()['replies'], [dict(self.pending(at=NOW), id=6991)])
+
+    def reply_files(self):
+        return sorted(p.name for p in self.dir.iterdir() if p.name.startswith('reply-'))
+
+    def test_adopted_pushback_counts_from_what_was_sent(self):
+        self.first_send_fails('--pushback')
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW)]))
+        # The retry has other text and no --pushback, but the reply that arrived was a pushback.
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        thread_101 = self.state()['threads'][0]
+        self.assertEqual((thread_101['status'], thread_101['pushbacks']), ('pushed-back', 1))
+        # So a later pushback on the thread is refused.
+        self.body_file.write_bytes(b'Third text.\n')
+        self.assertEqual(self.reply('--pushback', code=7).stdout, 'refused: pushback limit on thread 101\n')
+
+    def test_found_pushback_holds_a_new_pushback(self):
+        # The first pushback arrived and the author answered it: a new pushback would be the second.
+        self.first_send_fails('--pushback')
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        proc = self.reply('--pushback', code=7, now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, 'refused: pushback limit on thread 101\n')
+        self.assertEqual(self.posts(), [])
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at=NOW), id=6991)])
+        self.assertEqual((state['threads'][0]['status'], state['threads'][0]['pushbacks']), ('pushed-back', 1))
+        # A plain answer still goes out, and counts no pushback.
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        self.reply(now='2026-12-05T10:06:00Z')
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.state()['threads'][0]['pushbacks'], 1)
+
+    def test_stale_entry_files_are_removed(self):
+        self.first_send_fails('--pushback')
+        a = f'reply-101-{sha256(REPLY_TEXT)[:16]}'
+        b = f'reply-101-{sha256(OTHER_TEXT)[:16]}'
+        self.assertEqual(self.reply_files(), [f'{a}.json', f'{a}.meta.json'])
+        self.assertEqual(json.loads((self.dir / f'{a}.meta.json').read_text(encoding='utf-8')), {'pushback': True})
+        self.assertEqual((self.dir / f'{a}.meta.json').stat().st_mode & 0o077, 0)
+        # The first send never arrived: its entry and its two files go, and the new reply keeps its own.
+        self.routes(comments='[]')
+        self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(self.reply_files(), [f'{b}.json', f'{b}.meta.json'])
+        self.assertEqual(json.loads((self.dir / f'{b}.meta.json').read_text(encoding='utf-8')), {'pushback': False})
+        self.assertEqual(self.state()['threads'], base_state()['threads'])
+
+    def test_reply_to_an_unknown_thread(self):
+        before = self.state()
+        self.reply(thread_id='999', code=2)
+        self.reply(thread_id='x', code=2)
+        self.run_pr('reply', '--dir', str(self.dir), '--thread', '101', '--body-file', str(self.tmp / 'no.txt'),
+                    code=2)
+        self.run_pr('reply', '--dir', str(self.dir), '--thread', '101', code=2)
+        for content in (b'\xff\xfe', b''):
+            with self.subTest(content=content):
+                self.body_file.write_bytes(content)
+                self.reply(code=2)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+        self.assertEqual(self.state(), before)
+        self.body_file.write_bytes(REPLY_TEXT.encode('utf-8'))
+        self.state_file.unlink()
+        self.reply(code=2)
+        self.state_file.write_text('{"version": 2}', encoding='utf-8')
+        self.reply(code=3)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+
+
+def git_env():
+    """An env for git that reads no config of this machine and needs no identity from it."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update({'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
+                'GIT_AUTHOR_NAME': 'tester', 'GIT_AUTHOR_EMAIL': 'tester',
+                'GIT_COMMITTER_NAME': 'tester', 'GIT_COMMITTER_EMAIL': 'tester'})
+    return env
+
+
+@unittest.skipUnless(NODE, 'node is not on PATH')
+@unittest.skipUnless(shutil.which('git'), 'git is not on PATH')
+class DeltaBase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / 'state'
+        self.dir.mkdir()
+        self.state_file = self.dir / 'state.json'
+        self.remote = self.tmp / 'remote.git'
+        self.work = self.tmp / 'work'
+        self.clone = self.tmp / 'clone'
+        self.env = git_env()
+        self.git('-c', 'init.defaultBranch=main', 'init', '-q', '--bare', str(self.remote))
+        self.git('-c', 'init.defaultBranch=main', 'init', '-q', str(self.work))
+        self.git('-C', str(self.work), 'remote', 'add', 'origin', self.remote.as_uri())
+        self.base = self.commit('base')
+        self.push('main', 'refs/pull/12/head')
+
+    def git(self, *args, code=0):
+        proc = subprocess.run(['git', *args], capture_output=True, text=True, env=self.env, timeout=30,
+                              check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc.stdout.strip()
+
+    def commit(self, message):
+        self.git('-C', str(self.work), 'commit', '-q', '--allow-empty', '-m', message)
+        return self.git('-C', str(self.work), 'rev-parse', 'HEAD')
+
+    def push(self, *refs):
+        """Force-push the HEAD of the work repo to each ref of the remote (a branch name or a full ref)."""
+        self.git('-C', str(self.work), 'push', '-q', '--force', 'origin',
+                 *[f'HEAD:{r if r.startswith("refs/") else "refs/heads/" + r}' for r in refs])
+
+    def rewrite(self):
+        """Make a commit on the base that does not descend from the work HEAD of now."""
+        self.git('-C', str(self.work), 'reset', '-q', '--hard', self.base)
+        return self.commit('rewritten')
+
+    def do_clone(self):
+        # A file:// URL makes git use its transport, so the clone gets only the objects that a ref reaches.
+        self.git('clone', '-q', self.remote.as_uri(), str(self.clone))
+
+    def delta_base(self, reviewed_head, code=0):
+        self.state_file.write_text(json.dumps(base_state(reviewed_head=reviewed_head)), encoding='utf-8')
+        env = dict(self.env)
+        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': NOW})
+        proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir), '--clone', str(self.clone)],
+                              capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def has(self, sha):
+        return subprocess.run(['git', '-C', str(self.clone), 'cat-file', '-e', f'{sha}^{{commit}}'],
+                              capture_output=True, env=self.env, check=False).returncode == 0
+
+    def test_prints_the_reviewed_head(self):
+        self.do_clone()
+        reviewed = self.commit('reviewed')
+        self.commit('more work')
+        # The PR ref moved forward past the reviewed head, and the clone has fetched neither.
+        self.push('refs/pull/12/head')
+        self.assertFalse(self.has(reviewed))
+        self.assertEqual(self.delta_base(reviewed), reviewed + '\n')
+        self.assertTrue(self.has(reviewed))
+
+    def test_force_push_gives_whole(self):
+        # Review Focus 2: the reviewed commit exists in no ref and was never fetched.
+        reviewed = self.commit('reviewed')
+        self.push('main', 'refs/pull/12/head')
+        self.rewrite()
+        self.push('main', 'refs/pull/12/head')
+        self.do_clone()
+        self.assertFalse(self.has(reviewed))
+        self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
+        self.assertFalse(self.has(reviewed))
+
+    def test_force_push_gives_whole_when_the_clone_holds_the_old_head(self):
+        # Review Focus 2 in the real flow: the review clone fetched and checked out the reviewed head.
+        self.do_clone()
+        reviewed = self.commit('reviewed')
+        self.push('refs/pull/12/head')
+        self.git('-C', str(self.clone), 'fetch', '-q', 'origin', 'refs/pull/12/head')
+        self.git('-C', str(self.clone), 'checkout', '-q', '--detach', reviewed)
+        self.rewrite()
+        self.push('refs/pull/12/head')
+        self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
+        self.assertTrue(self.has(reviewed))
+
+    def test_reviewed_head_on_another_branch_gives_whole(self):
+        reviewed = self.commit('reviewed')
+        self.push('keep', 'refs/pull/12/head')
+        self.rewrite()
+        self.push('refs/pull/12/head')
+        self.do_clone()
+        # The clone holds the commit through origin/keep, but the PR no longer does.
+        self.assertTrue(self.has(reviewed))
+        self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
+
+    def test_no_reviewed_head_gives_whole(self):
+        self.do_clone()
+        self.assertEqual(self.delta_base(''), 'WHOLE\n')
+
+    def test_bad_input_and_failed_fetch(self):
+        self.do_clone()
+        # A reviewed head that is not a commit id is a broken state: git never sees it as an option.
+        self.assertEqual(self.delta_base('--upload-pack=touch x', code=3), '')
+        # A PR ref that the remote does not hold is a failed fetch, not WHOLE.
+        self.git('-C', str(self.work), 'push', '-q', 'origin', ':refs/pull/12/head')
+        self.assertEqual(self.delta_base(self.base, code=3), '')
+        shutil.rmtree(self.remote)
+        self.assertEqual(self.delta_base(self.base, code=3), '')
+        self.state_file.unlink()
+        proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir), '--clone', str(self.clone)],
+                              capture_output=True, text=True, env=self.env, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 2)
+        proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir)],
+                              capture_output=True, text=True, env=self.env, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 2)
 
 
 if __name__ == '__main__':

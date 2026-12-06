@@ -11,19 +11,23 @@
 //   node pr.mjs decide --dir <d> --text-file <file> [--thread <id>]
 //   node pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]
 //   node pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]
+//   node pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]
+//   node pr.mjs delta-base --dir <d> --clone <path>
 //   node pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]
 //
 // The state is <d>/state.json (version 1). Each write is a rename of a temp file
 // in the same dir. init reads the login of this account and the author of the
 // PR with gh, and makes this session the driver. MONET_PR_NOW (an ISO time)
 // replaces the system clock, and CLAUDE_CODE_SESSION_ID names this session.
-// post is the only verb that writes to GitHub.
+// post and reply are the only verbs that write to GitHub.
 //
 // watch polls the PR, keeps its baseline and pending event lines in
 // <d>/watch.json, and appends each line it prints to <d>/events.log. It prints
 // only when it exits: the event lines once they settled, DEADLINE, EXPIRED,
-// or with --once PENDING. MONET_PR_POLL_SECONDS replaces the sleep between
-// polls, for tests only.
+// or with --once PENDING. When gh cannot poll 7 days after the last event, it
+// prints the pending lines and DEADLINE. For tests only, MONET_PR_POLL_SECONDS
+// replaces the sleep between polls, and MONET_PR_TRACE_SLEEP (when set) makes
+// watch write `sleep <seconds>` to stderr before each sleep.
 //
 // Exit codes: 0 done. 2 usage error or a missing input (also: no session id).
 // 3 any other failure. 4 this session is not the driver. 5 gh acts as another
@@ -32,6 +36,7 @@
 // response body), and nothing was recorded as posted.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RelayError, readJSON, sessionId, writeJSONAtomic } from '../../../hooks/relay-lib.mjs';
@@ -45,6 +50,8 @@ const USAGE = [
   '       pr.mjs decide --dir <d> --text-file <file> [--thread <id>]',
   '       pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]',
   '       pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]',
+  '       pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]',
+  '       pr.mjs delta-base --dir <d> --clone <path>',
   '       pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]',
 ].join('\n');
 const PR_URL = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
@@ -63,6 +70,8 @@ const FLAGS = {
   decide: { values: ['dir', 'text-file', 'thread'], switches: [] },
   ready: { values: ['dir', 'delta-blockers'], switches: ['delta-sampled'] },
   post: { values: ['dir', 'payload', 'delta-blockers'], switches: ['delta-sampled', 'confirmed'] },
+  reply: { values: ['dir', 'thread', 'body-file'], switches: ['pushback', 'confirmed'] },
+  'delta-base': { values: ['dir', 'clone'], switches: [] },
   watch: { values: ['dir', 'quiet', 'max-seconds'], switches: ['once'] },
 };
 const VIEW_FIELDS = 'state,isDraft,headRefOid,author';
@@ -73,6 +82,10 @@ const SEVERITIES = ['blocker', 'suggestion', 'nit'];
 const SKEW_MS = 5 * 60 * 1000;
 // REVIEW_STATES maps each event that post sends to the state GitHub gives the review.
 const REVIEW_STATES = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' };
+// MAX_PUSHBACKS is the most replies with --pushback on one thread.
+const MAX_PUSHBACKS = 1;
+// COMMIT_ID is the form of a reviewed head that delta-base hands to git.
+const COMMIT_ID = /^[0-9a-f]{7,64}$/;
 
 function usageError(message) {
   return new RelayError(2, message ? `pr: ${message}` : USAGE);
@@ -316,16 +329,21 @@ function cmdThreadSet(flags) {
   return '';
 }
 
+// readText returns the text of a UTF-8 file, as read. A file that cannot be
+// read, or is not UTF-8, is a usage error.
+function readText(file) {
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch (e) { throw usageError(`cannot read ${file}`); }
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch (e) {
+    throw usageError(`${file} is not UTF-8`);
+  }
+}
+
 // cmdDecide appends the bytes of the file as the text of a decision, as read.
 function cmdDecide(flags) {
   need(flags, 'dir', 'text-file');
   const thread = flags.thread === undefined ? null : intFlag(flags, 'thread', 0);
-  let bytes;
-  try { bytes = fs.readFileSync(flags['text-file']); } catch (e) { throw usageError(`cannot read ${flags['text-file']}`); }
-  let text;
-  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch (e) {
-    throw usageError(`${flags['text-file']} is not UTF-8`);
-  }
+  const text = readText(flags['text-file']);
   const state = loadState(flags.dir);
   if (thread !== null) findThread(state, thread);
   state.decisions.push({ at: now(), thread, text });
@@ -441,6 +459,19 @@ function fetchThreads(state, payload, reviewId, n) {
   return threads;
 }
 
+// guardWrite runs the checks that come before each write to GitHub, in order:
+// this session is the driver (exit 4), --confirmed is given under --confirm
+// (exit 7), and gh acts as `me` (exit 5).
+function guardWrite(state, flags) {
+  const sid = sessionId();
+  if (!state.driver || !sid || state.driver.session !== sid) {
+    throw new RelayError(4, `pr: this session is not the driver of ${state.pr.url}`);
+  }
+  if (state.mode.confirm && !flags.confirmed) throw new Outcome(7, 'refused: --confirmed is missing under --confirm');
+  const login = gh(['api', 'user', '--jq', '.login']).trim();
+  if (login !== state.me) throw new RelayError(5, `pr: gh acts as ${login || 'no account'}, not ${state.me}`);
+}
+
 // cmdPost posts the payload as one review, after the guards: the driver,
 // --confirmed under --confirm, the gh account, the PR head, and the approval
 // rules. A round whose post may have reached GitHub adopts that review.
@@ -451,13 +482,7 @@ function cmdPost(flags) {
   const { review } = payload;
   const dir = path.resolve(flags.dir);
   const state = loadState(dir);
-  const sid = sessionId();
-  if (!state.driver || !sid || state.driver.session !== sid) {
-    throw new RelayError(4, `pr: this session is not the driver of ${state.pr.url}`);
-  }
-  if (state.mode.confirm && !flags.confirmed) throw new Outcome(7, 'refused: --confirmed is missing under --confirm');
-  const login = gh(['api', 'user', '--jq', '.login']).trim();
-  if (login !== state.me) throw new RelayError(5, `pr: gh acts as ${login || 'no account'}, not ${state.me}`);
+  guardWrite(state, flags);
   const view = viewPr(state);
   if (view.state !== 'OPEN' || view.headRefOid !== review.commit_id) {
     throw new Outcome(6, `moved ${view.state} ${view.headRefOid}`);
@@ -516,6 +541,208 @@ function cmdPost(flags) {
   saveState(dir, state);
   const url = typeof posted.html_url === 'string' && posted.html_url ? posted.html_url : `${state.pr.url}#pullrequestreview-${posted.id}`;
   return `posted ${url} ${posted.id} ${event} ${sent.review.comments.length}`;
+}
+
+// sameText is true when two bodies differ at most in CRLF against LF line ends
+// and in whitespace at the end, which is how GitHub may give a body back.
+function sameText(a, b) {
+  const norm = (s) => s.replace(/\r\n/g, '\n').trimEnd();
+  return norm(a) === norm(b);
+}
+
+function sha256(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function isPending(entry) {
+  return entry.id === null || entry.id === undefined;
+}
+
+// replyInput is the JSON file that gh sends for a reply: one per thread and text.
+function replyInput(dir, thread, sha) {
+  return path.join(dir, `reply-${thread}-${sha.slice(0, 16)}.json`);
+}
+
+// replyMeta is the sidecar of the input file: {"pushback": bool}, what the
+// send was beside its text, as the state holds no field for it.
+function replyMeta(dir, thread, sha) {
+  return path.join(dir, `reply-${thread}-${sha.slice(0, 16)}.meta.json`);
+}
+
+// sentPushback is true when the send of an entry was a pushback. A missing or
+// broken sidecar (an entry from before the sidecar) reads as no pushback.
+function sentPushback(dir, entry) {
+  try { return JSON.parse(fs.readFileSync(replyMeta(dir, entry.thread, entry.sha256), 'utf8')).pushback === true; } catch (e) {
+    return false;
+  }
+}
+
+// countPushback records one pushback on the thread.
+function countPushback(thread) {
+  thread.pushbacks = (Number(thread.pushbacks) || 0) + 1;
+  thread.status = 'pushed-back';
+}
+
+// sentText returns the text that a pending entry sent, from its input file, or
+// null when that file is gone or holds another text.
+function sentText(dir, entry) {
+  try {
+    const sent = JSON.parse(fs.readFileSync(replyInput(dir, entry.thread, entry.sha256), 'utf8'));
+    if (sent && typeof sent.body === 'string' && sha256(sent.body) === entry.sha256) return sent.body;
+  } catch (e) { /* no file: the hash alone is compared */ }
+  return null;
+}
+
+// resolvePending looks on GitHub, with one read of the comments, for the reply
+// that each pending entry of the thread sent: by `me`, on the thread, with the
+// text of the entry, created after the entry was written (the time rule of
+// findPosted), and not recorded by any entry. A found entry gets the id of
+// its comment, and its pushback (from its sidecar) counts on the thread. An
+// entry that is not found never reached GitHub and is removed with its files,
+// except the one with the text of this run, which this run sends again.
+// It returns the entry whose comment answers this run (the one with the same
+// text, else the newest comment of the thread when it is ours), and the entry
+// to send again; both null when there is nothing of the kind.
+function resolvePending(dir, state, threadState, body, sha) {
+  const thread = threadState.id;
+  const pending = state.replies.filter((r) => r && r.thread === thread && isPending(r));
+  if (!pending.length) return { adopted: null, resend: null };
+  for (const entry of pending) {
+    if (Number.isNaN(Date.parse(entry.pending_at))) {
+      throw new RelayError(3, `pr: a reply on thread ${thread} has a bad pending_at`);
+    }
+  }
+  const { owner, repo, number } = state.pr;
+  const comments = parsePages(gh(['api', `repos/${owner}/${repo}/pulls/${number}/comments`, '--paginate']),
+    'review comments').filter((c) => c && c.in_reply_to_id === thread && Number.isSafeInteger(c.id));
+  const newest = comments.reduce((top, c) => Math.max(top, c.id), 0);
+  const recorded = new Set(state.replies.map((r) => r && r.id).filter((id) => id !== null && id !== undefined));
+  let same = null;
+  let last = null;
+  let resend = null;
+  for (const entry of pending) {
+    const text = entry.sha256 === sha ? body : sentText(dir, entry);
+    const since = Math.floor(Date.parse(entry.pending_at) / 1000) * 1000 - SKEW_MS;
+    const found = comments.find((c) => c.user && c.user.login === state.me && !recorded.has(c.id)
+      && typeof c.body === 'string' && (text === null ? sha256(c.body) === entry.sha256 : sameText(c.body, text))
+      && typeof c.created_at === 'string' && Date.parse(c.created_at) >= since);
+    if (found) {
+      entry.id = found.id;
+      recorded.add(found.id);
+      if (sentPushback(dir, entry)) countPushback(threadState);
+      const hit = { entry, comment: found };
+      if (entry.sha256 === sha) same = hit;
+      if (!last || found.id > last.comment.id) last = hit;
+    } else if (entry.sha256 === sha && !resend) {
+      resend = entry;
+    } else {
+      state.replies.splice(state.replies.indexOf(entry), 1);
+      // The files stay while another entry has the same thread and text: they
+      // are the record of what that entry sent.
+      if (!state.replies.some((r) => r && r.thread === thread && r.sha256 === entry.sha256)) {
+        for (const file of [replyInput(dir, thread, entry.sha256), replyMeta(dir, thread, entry.sha256)]) {
+          try { fs.rmSync(file, { force: true }); } catch (e) { /* best effort */ }
+        }
+      }
+    }
+  }
+  const adopted = same || (last && last.comment.id === newest ? last : null);
+  return { adopted, resend: adopted ? null : resend };
+}
+
+// cmdReply posts the text of the body file as a reply on a thread of the
+// state, after the guards of post and, with --pushback, the pushback limit. An
+// entry in `replies` is written before the post and gets the comment id after
+// it. Before a send, each pending entry of the thread is resolved against
+// GitHub, so that a reply which reached GitHub is adopted, and is not followed
+// by a second answer to the same state of the thread.
+function cmdReply(flags) {
+  need(flags, 'dir', 'thread', 'body-file');
+  const id = intFlag(flags, 'thread', 0);
+  const body = readText(flags['body-file']);
+  if (!body.trim()) throw usageError(`${flags['body-file']} holds no text`);
+  const dir = path.resolve(flags.dir);
+  const state = loadState(dir);
+  const thread = findThread(state, id);
+  guardWrite(state, flags);
+  const limited = () => flags.pushback && (Number(thread.pushbacks) || 0) >= MAX_PUSHBACKS;
+  if (limited()) throw new Outcome(7, `refused: pushback limit on thread ${id}`);
+  const sha = sha256(body);
+  const { adopted, resend } = resolvePending(dir, state, thread, body, sha);
+  // A pushback that the resolution found counts too: a new one would pass the
+  // limit. Keep what the resolution learned from GitHub, and send nothing.
+  if (!adopted && limited()) {
+    saveState(dir, state);
+    throw new Outcome(7, `refused: pushback limit on thread ${id}`);
+  }
+  let entry;
+  let posted;
+  if (adopted) {
+    ({ entry, comment: posted } = adopted);
+  } else {
+    entry = resend;
+    if (!entry) {
+      entry = { thread: id, sha256: sha, pending_at: now(), id: null };
+      state.replies.push(entry);
+    }
+    // gh sends the JSON file as is, so no shell and no gh field rule (such as
+    // a leading @) can change the text.
+    const input = replyInput(dir, id, sha);
+    writeJSONAtomic(input, { body });
+    writeJSONAtomic(replyMeta(dir, id, sha), { pushback: flags.pushback === true });
+    saveState(dir, state);
+    const { owner, repo, number } = state.pr;
+    const res = ghRun(['api', '--method', 'POST', `repos/${owner}/${repo}/pulls/${number}/comments/${id}/replies`,
+      '--input', input]);
+    if (res.code !== 0) throw new Outcome(8, (res.stdout.trim() || res.stderr.trim() || `gh exited ${res.code}`));
+    try { posted = JSON.parse(res.stdout); } catch (e) { posted = null; }
+  }
+  if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0) {
+    throw new RelayError(3, `pr: GitHub gave no valid comment id: ${JSON.stringify(posted)}`);
+  }
+  // One write records the id, and the pushback of this run's own send with it.
+  // An adopted entry counted its own pushback in the resolution.
+  entry.id = posted.id;
+  if (!adopted && flags.pushback) countPushback(thread);
+  saveState(dir, state);
+  const url = typeof posted.html_url === 'string' && posted.html_url ? posted.html_url : `${state.pr.url}#discussion_r${posted.id}`;
+  return `replied ${url} ${posted.id}`;
+}
+
+// cmdDeltaBase prints the commit that a later round diffs from: the reviewed
+// head when, after a fetch, the clone has it and it is an ancestor of the
+// current head of the PR (the ref refs/pull/<n>/head of origin), else WHOLE
+// (nothing was reviewed yet, or a force-push removed the reviewed head). The
+// PR head comes from the remote, not from the checkout of the clone. An empty
+// reviewed head prints WHOLE with no fetch.
+function cmdDeltaBase(flags) {
+  need(flags, 'dir', 'clone');
+  const state = loadState(flags.dir);
+  const head = state.reviewed_head;
+  if (head === '') return 'WHOLE';
+  if (typeof head !== 'string' || !COMMIT_ID.test(head)) {
+    throw new RelayError(3, `pr: the reviewed head in the state is not a commit id: ${JSON.stringify(head)}`);
+  }
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const git = (args) => execFileSync('git', ['-C', flags.clone, ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, env });
+  const failed = (what, e) => {
+    const why = (e.stderr && String(e.stderr).trim()) || e.message;
+    return new RelayError(3, `pr: git -C ${flags.clone} ${what} failed: ${why}`);
+  };
+  const prRef = `refs/pull/${state.pr.number}/head`;
+  let prHead;
+  try {
+    git(['fetch', 'origin']);
+    git(['fetch', 'origin', prRef]);
+    prHead = git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}']).trim();
+  } catch (e) { throw failed(`fetch origin ${prRef}`, e); }
+  try { git(['cat-file', '-e', `${head}^{commit}`]); } catch (e) { return 'WHOLE'; }
+  try { git(['merge-base', '--is-ancestor', head, prHead]); } catch (e) {
+    if (e.status === 1) return 'WHOLE';
+    throw failed('merge-base --is-ancestor', e);
+  }
+  return head;
 }
 
 // WATCH_MAX_SECONDS is the default of --max-seconds; 0 means no limit. A measurement of the harness limit may change it.
@@ -653,21 +880,35 @@ function diffPr(state, base, pr) {
   return { lines, baseline };
 }
 
-// pastDeadline is true when nothing is pending and 7 days passed since the
-// last event.
-function pastDeadline(watch, state, at) {
-  return !watch.pending.length && Date.parse(at) - Date.parse(state.last_event_at) >= DEADLINE_MS;
+// eventTime is last_event_at of the state in ms, or NaN when it is no time.
+function eventTime(state) {
+  return typeof state.last_event_at === 'string' ? Date.parse(state.last_event_at) : NaN;
+}
+
+// pastDeadline is true when 7 days passed since the last event.
+function pastDeadline(state, at) {
+  return Date.parse(at) - eventTime(state) >= DEADLINE_MS;
+}
+
+// logLines appends each line to <dir>/events.log, after the time `at`.
+function logLines(dir, at, lines) {
+  fs.appendFileSync(path.join(dir, 'events.log'), lines.map((l) => `${at} ${l}\n`).join(''), { mode: 0o600 });
 }
 
 // pollOnce runs one poll at `at`, and records what changed. It returns the
 // output that ends the watch, or null to go on. A poll that did not count
-// changes nothing, but the deadline still holds.
+// changes nothing, but the deadline still holds: past it, the watch ends with
+// the pending lines, as they can no longer settle.
 function pollOnce(dir, at, quiet) {
   const watchFile = path.join(dir, 'watch.json');
   const state = loadState(dir);
   const watch = loadWatch(watchFile);
   const pr = fetchPr(state);
-  if (pr === null) return pastDeadline(watch, state, at) ? 'DEADLINE' : null;
+  if (pr === null) {
+    if (!pastDeadline(state, at)) return null;
+    if (watch.pending.length) logLines(dir, at, watch.pending);
+    return [...watch.pending, 'DEADLINE'].join('\n');
+  }
   const before = JSON.stringify(watch);
   const { lines, baseline } = diffPr(state, watch.baseline, pr);
   watch.baseline = baseline;
@@ -685,10 +926,10 @@ function pollOnce(dir, at, quiet) {
   let out = null;
   if (watch.pending.length && (quietFor >= quiet || watch.pending.some((l) => SETTLE_AT_ONCE.includes(l)))) {
     out = watch.pending.join('\n');
-    fs.appendFileSync(path.join(dir, 'events.log'), watch.pending.map((l) => `${at} ${l}\n`).join(''), { mode: 0o600 });
+    logLines(dir, at, watch.pending);
     watch.pending = [];
     watch.last_change_at = null;
-  } else if (pastDeadline(watch, state, at)) {
+  } else if (!watch.pending.length && pastDeadline(state, at)) {
     out = 'DEADLINE';
   }
   if (JSON.stringify(watch) !== before) writeJSONAtomic(watchFile, watch);
@@ -700,7 +941,7 @@ function pollOnce(dir, at, quiet) {
 function pollSeconds(dir, at) {
   const fixed = process.env.MONET_PR_POLL_SECONDS;
   if (fixed !== undefined) return Number(fixed);
-  const age = Date.parse(at) - Date.parse(loadState(dir).last_event_at);
+  const age = Date.parse(at) - eventTime(loadState(dir));
   return age < DAY_MS ? POLL_FIRST_DAY_SECONDS : POLL_LATER_SECONDS;
 }
 
@@ -716,7 +957,11 @@ function cmdWatch(flags) {
     throw usageError('MONET_PR_POLL_SECONDS must be more than 0');
   }
   now();
-  loadState(dir);
+  // A last_event_at that is no time would hold the deadline off for ever.
+  const state = loadState(dir);
+  if (Number.isNaN(eventTime(state))) {
+    throw new RelayError(3, `pr: last_event_at in ${stateFile(dir)} is not a time: ${JSON.stringify(state.last_event_at)}`);
+  }
   const start = Date.now();
   for (;;) {
     const at = now();
@@ -725,6 +970,8 @@ function cmdWatch(flags) {
     if (flags.once) return 'PENDING';
     const wait = pollSeconds(dir, at);
     if (maxSeconds > 0 && (Date.now() - start) / 1000 + wait >= maxSeconds) return 'EXPIRED';
+    // A sync write, as the sleep blocks the event loop that would flush stderr.
+    if (process.env.MONET_PR_TRACE_SLEEP) fs.writeSync(2, `sleep ${wait}\n`);
     sleep(wait * 1000);
   }
 }
@@ -738,6 +985,8 @@ const VERBS = {
   decide: cmdDecide,
   ready: cmdReady,
   post: cmdPost,
+  reply: cmdReply,
+  'delta-base': cmdDeltaBase,
   watch: cmdWatch,
 };
 
