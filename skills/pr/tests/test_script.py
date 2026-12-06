@@ -385,8 +385,8 @@ class PostCommand(unittest.TestCase):
         return (json.dumps([{'id': 5001, 'path': 'a.go', 'line': 7, 'body': BLOCKER['body']}])
                 + json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]))
 
-    def assert_refused(self, proc, before):
-        self.assertTrue(proc.stdout.startswith('refused: '), proc.stdout)
+    def assert_refused(self, proc, before, reason):
+        self.assertEqual(proc.stdout, f'refused: {reason}\n')
         self.assertEqual(self.posts(), [])
         self.assertEqual(self.state(), before)
 
@@ -405,7 +405,7 @@ class PostCommand(unittest.TestCase):
         self.edit_state(mode={'confirm': True, 'html': False})
         before = self.state()
         proc = self.post(code=7)
-        self.assert_refused(proc, before)
+        self.assert_refused(proc, before, '--confirmed is missing under --confirm')
         self.assertEqual(fakegh.calls(self.tmp), [])
         self.post('--confirmed')
         self.assertEqual(len(self.posts()), 1)
@@ -440,17 +440,17 @@ class PostCommand(unittest.TestCase):
 
     def test_approve_refused_when(self):
         cases = {
-            'sampled': ({'sampled': True}, {}, [], ('nit',)),
+            'diff sampled': ({'sampled': True}, {}, [], ('nit',)),
             'delta sampled': ({}, {}, ['--delta-sampled'], ('nit',)),
-            'delta blockers': ({}, {}, ['--delta-blockers', '1'], ('nit',)),
+            'delta blockers 1': ({}, {}, ['--delta-blockers', '1'], ('nit',)),
             'draft': ({}, {'isDraft': True}, [], ('nit',)),
             'author is me': ({}, {'author': {'login': 'reviewer'}}, [], ('nit',)),
-            'open blocker thread': ({'threads': [thread(101, 'blocker', 'open')]}, {}, [], ('nit',)),
-            'pushed-back suggestion thread': ({'threads': [thread(102, 'suggestion', 'pushed-back')]}, {}, [],
-                                              ('nit',)),
-            'escalated thread': ({'threads': [thread(103, 'nit', 'escalated')]}, {}, [], ('nit',)),
-            'blocker in the payload': ({}, {}, [], ('blocker',)),
-            'suggestion in round 1': ({}, {}, [], ('suggestion',)),
+            'thread 101 blocker open': ({'threads': [thread(101, 'blocker', 'open')]}, {}, [], ('nit',)),
+            'thread 102 suggestion pushed-back': ({'threads': [thread(102, 'suggestion', 'pushed-back')]}, {},
+                                                  [], ('nit',)),
+            'thread 103 escalated': ({'threads': [thread(103, 'nit', 'escalated')]}, {}, [], ('nit',)),
+            'a blocker in the review': ({}, {}, [], ('blocker',)),
+            'a suggestion in round 1': ({}, {}, [], ('suggestion',)),
         }
         for name, (fields, view, flags, severities) in cases.items():
             with self.subTest(reason=name):
@@ -459,7 +459,7 @@ class PostCommand(unittest.TestCase):
                 self.routes(view=view)
                 self.payload(event='APPROVE', comments=(NIT,), severities=severities)
                 before = self.state()
-                self.assert_refused(self.post(*flags, code=7), before)
+                self.assert_refused(self.post(*flags, code=7), before, f'approval held by {name}')
 
     def test_approve_with_nits_only_posts(self):
         self.payload(event='APPROVE', comments=(NIT,), severities=('nit',), body='The retry loop is clear.')
@@ -474,8 +474,7 @@ class PostCommand(unittest.TestCase):
         self.payload(event='APPROVE', comments=(NIT,), severities=('suggestion',))
         before = self.state()
         proc = self.post(code=7)
-        self.assert_refused(proc, before)
-        self.assertIn('suggestion', proc.stdout)
+        self.assert_refused(proc, before, 'approval held by a suggestion in round 1')
 
     def test_comment_review_posts_and_records_threads(self):
         payload = self.payload()
@@ -594,6 +593,87 @@ class PostCommand(unittest.TestCase):
         self.assertEqual(len(self.posts()), 1)
         self.assertEqual(self.state()['rounds'][0]['review_id'], 900)
         self.assertEqual(len(self.state()['rounds']), 1)
+
+    def test_crash_in_the_same_second_adopts_its_review(self):
+        # The round began at .700 of a second, and GitHub keeps whole seconds only.
+        self.payload()
+        self.started_round()
+        self.state_file.write_text(self.state_file.read_text(encoding='utf-8').replace(
+            '2026-12-05T09:30:00Z', '2026-12-05T09:30:00.700Z'), encoding='utf-8')
+        mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
+                 'submitted_at': '2026-12-05T09:30:00Z', 'html_url': REVIEW_URL}]
+        self.routes(reviews=json.dumps(mine), comments=self.posted_comments())
+        self.post()
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state()['rounds'][0]['review_id'], 900)
+
+    def test_meta_severity_must_be_known(self):
+        metas = ([{'severity': 'Blocker', 'category': 'x'}], [{'category': 'x'}], [None], ['blocker'])
+        for meta in metas:
+            with self.subTest(meta=meta):
+                self.payload_file.write_text(json.dumps({
+                    'review': {'commit_id': HEAD, 'event': 'APPROVE', 'body': 'b', 'comments': [NIT]},
+                    'meta': meta}), encoding='utf-8')
+                self.post(code=2)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+
+    def test_failed_thread_fetch_retry_posts_once(self):
+        self.payload()
+        mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
+                 'submitted_at': NOW, 'html_url': REVIEW_URL}]
+        self.routes(reviews=json.dumps(mine), comments=self.posted_comments(),
+                    first=[{'match': 'reviews/900/comments', 'stdout': '', 'code': 1, 'once': True}])
+        self.post(code=3)
+        state = self.state()
+        self.assertEqual([(r['n'], r['review_id']) for r in state['rounds']], [(1, None)])
+        self.assertEqual((state['threads'], state['status']), ([], 'reviewing'))
+        proc = self.post(now='2026-12-05T10:02:00Z')
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+        self.assertEqual(len(self.posts()), 1)
+        state = self.state()
+        self.assertEqual([(r['n'], r['review_id'], r['event']) for r in state['rounds']], [(1, 900, 'COMMENT')])
+        self.assertEqual([t['id'] for t in state['threads']], [5001, 5002])
+
+    def test_retry_with_a_new_body_adopts_the_sent_review(self):
+        sent = self.payload()
+        self.started_round()
+        (self.dir / 'round-1.json').write_text(json.dumps(sent), encoding='utf-8')
+        (self.dir / 'round-1.review.json').write_text(json.dumps(sent['review']), encoding='utf-8')
+        self.payload(body='Two short notes.')
+        mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
+                 'submitted_at': '2026-12-05T09:31:00Z', 'html_url': REVIEW_URL}]
+        self.routes(reviews=json.dumps(mine), comments=self.posted_comments())
+        proc = self.post()
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(json.loads((self.dir / 'round-1.json').read_text(encoding='utf-8')), sent)
+        self.assertEqual(json.loads((self.dir / 'round-1.review.json').read_text(encoding='utf-8')),
+                         sent['review'])
+        state = self.state()
+        self.assertEqual(state['rounds'][0]['review_id'], 900)
+        self.assertEqual([(t['id'], t['severity']) for t in state['threads']], [(5001, 'blocker'), (5002, 'nit')])
+
+    def test_post_needs_a_review_id(self):
+        self.payload()
+        for answer in ({'html_url': REVIEW_URL}, {'id': 'x', 'html_url': REVIEW_URL}, {'id': 0}):
+            with self.subTest(answer=answer):
+                self.write_state(self.base_state())
+                self.routes(first=[{'match': '--method POST', 'stdout': json.dumps(answer)}])
+                self.post(code=3)
+                state = self.state()
+                self.assertEqual(state['rounds'][0]['review_id'], None)
+                self.assertEqual((state['threads'], state['status']), ([], 'reviewing'))
+        # A review id with no html_url prints the review URL built from the PR URL.
+        self.write_state(self.base_state())
+        self.routes(comments=self.posted_comments(), first=[{'match': '--method POST', 'stdout': '{"id": 900}'}])
+        self.assertEqual(self.post().stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+
+    def test_approve_resuming_round_one_refuses_a_suggestion(self):
+        self.started_round()
+        self.payload(event='APPROVE', comments=(NIT,), severities=('suggestion',))
+        before = self.state()
+        proc = self.post(code=7)
+        self.assert_refused(proc, before, 'approval held by a suggestion in round 1')
 
     def test_payload_lengths_must_match(self):
         self.payload(severities=('blocker',))

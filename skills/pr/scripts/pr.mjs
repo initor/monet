@@ -58,6 +58,10 @@ const FLAGS = {
 };
 const VIEW_FIELDS = 'state,isDraft,headRefOid,author';
 const EVENTS = ['APPROVE', 'COMMENT'];
+// SEVERITIES are the severity words that SKILL.md gives a draft comment.
+const SEVERITIES = ['blocker', 'suggestion', 'nit'];
+// SKEW_MS is how far GitHub's clock may lag ours when a crashed round looks for its review.
+const SKEW_MS = 5 * 60 * 1000;
 
 function usageError(message) {
   return new RelayError(2, message ? `pr: ${message}` : USAGE);
@@ -372,34 +376,55 @@ function loadPayload(file) {
   if (payload.meta.length !== review.comments.length) {
     throw usageError(`the payload has ${review.comments.length} comments and ${payload.meta.length} meta entries`);
   }
+  if (!payload.meta.every((m) => m && typeof m === 'object' && SEVERITIES.includes(m.severity))) {
+    throw usageError(`each meta entry needs a severity of ${SEVERITIES.join(', ')}`);
+  }
   return payload;
 }
 
 // findPosted returns the review of this round that GitHub already holds: by
-// `me`, at the payload's commit, with its body, submitted after the round began.
+// `me`, at the commit and with the body of `review`, submitted after the round
+// began. The start is cut to whole seconds, less SKEW_MS, as GitHub keeps seconds.
 function findPosted(state, round, review) {
   const { owner, repo, number } = state.pr;
   const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/reviews`, '--paginate']);
-  const since = Date.parse(round.started_at);
+  const since = Math.floor(Date.parse(round.started_at) / 1000) * 1000 - SKEW_MS;
   return parsePages(text, 'reviews').find((r) => r && r.user && r.user.login === state.me
     && r.commit_id === review.commit_id && r.body === review.body
     && typeof r.submitted_at === 'string' && Date.parse(r.submitted_at) >= since) || null;
 }
 
-// recordThreads adds one thread per comment of the posted review, with the
+// readSent returns the payload that a round already wrote (and may have
+// posted), or null when the round has no review file. A broken file is exit 3.
+function readSent(dir, n) {
+  const reviewFile = path.join(dir, `round-${n}.review.json`);
+  if (!fs.existsSync(reviewFile)) return null;
+  try {
+    const review = JSON.parse(fs.readFileSync(reviewFile, 'utf8'));
+    const { meta } = loadPayload(path.join(dir, `round-${n}.json`));
+    if (!review || !Array.isArray(review.comments) || meta.length !== review.comments.length) throw new Error('mismatch');
+    return { review, meta };
+  } catch (e) {
+    throw new RelayError(3, `pr: the files of round ${n} in ${dir} are broken`);
+  }
+}
+
+// fetchThreads returns one thread per comment of the posted review, with the
 // severity of the payload comment that has the same path, line, and body.
-function recordThreads(state, payload, reviewId, n) {
+function fetchThreads(state, payload, reviewId, n) {
   const { owner, repo, number } = state.pr;
   const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/reviews/${reviewId}/comments`, '--paginate']);
   const used = new Set();
+  const threads = [];
   for (const c of parsePages(text, 'review comments')) {
     const line = c.line ?? c.original_line ?? null;
     const i = payload.review.comments.findIndex((p, k) => !used.has(k)
       && p.path === c.path && p.line === line && p.body === c.body);
     if (i >= 0) used.add(i);
-    state.threads.push({ id: c.id, path: c.path, line, severity: i >= 0 ? payload.meta[i].severity : null,
+    threads.push({ id: c.id, path: c.path, line, severity: i >= 0 ? payload.meta[i].severity : null,
       round: n, status: 'open', last_reply_seen: 0, pushbacks: 0 });
   }
+  return threads;
 }
 
 // cmdPost posts the payload as one review, after the guards: the driver,
@@ -434,17 +459,25 @@ function cmdPost(flags) {
   }
   if (!EVENTS.includes(review.event)) throw usageError(`the event must be one of ${EVENTS.join(', ')}`);
   const at = now();
-  let posted = resume ? findPosted(state, last, review) : null;
-  const postedAt = posted ? posted.submitted_at : at;
   const round = resume ? last : { n, head: review.commit_id, started_at: at, review_id: null, event: null, posted_at: null };
+  // A resumed round looks for the review it may have sent: the bytes of its
+  // review file when there is one, else the current payload.
+  let sent = payload;
+  let posted = null;
+  if (resume) {
+    const saved = readSent(dir, n);
+    posted = findPosted(state, last, saved ? saved.review : review);
+    if (posted && saved) sent = saved;
+  }
+  const adopted = posted !== null;
   Object.assign(round, {
-    head: review.commit_id,
+    head: sent.review.commit_id,
     delta_blockers: flags['delta-blockers'] === undefined ? 0 : Number(flags['delta-blockers']),
     delta_sampled: flags['delta-sampled'] === true,
   });
   if (!resume) state.rounds.push(round);
-  const reviewFile = path.join(dir, `round-${n}.review.json`);
-  if (!posted) {
+  if (!adopted) {
+    const reviewFile = path.join(dir, `round-${n}.review.json`);
     writeJSONAtomic(path.join(dir, `round-${n}.json`), payload);
     writeJSONAtomic(reviewFile, review);
     saveState(dir, state);
@@ -452,17 +485,23 @@ function cmdPost(flags) {
     const res = ghRun(['api', '--method', 'POST', `repos/${owner}/${repo}/pulls/${number}/reviews`, '--input', reviewFile]);
     if (res.code !== 0) throw new Outcome(8, (res.stdout.trim() || res.stderr.trim() || `gh exited ${res.code}`));
     try { posted = JSON.parse(res.stdout); } catch (e) { posted = null; }
-    if (!posted || posted.id === undefined) throw new RelayError(3, `pr: GitHub answered the post without a review id: ${res.stdout}`);
   }
-  Object.assign(round, { review_id: posted.id, event: review.event, posted_at: postedAt });
-  state.reviewed_head = review.commit_id;
-  state.status = review.event === 'APPROVE' ? 'approved' : 'watching';
+  if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0) {
+    throw new RelayError(3, `pr: GitHub gave no valid review id: ${JSON.stringify(posted)}`);
+  }
+  // The round is recorded as posted in one write, only after its threads were
+  // read, so that a failure before it leaves a round that the next post resumes.
+  const threads = fetchThreads(state, sent, posted.id, n);
+  const { event } = sent.review;
+  Object.assign(round, { review_id: posted.id, event, posted_at: adopted ? posted.submitted_at : at });
+  state.threads.push(...threads);
+  state.reviewed_head = sent.review.commit_id;
+  state.status = event === 'APPROVE' ? 'approved' : 'watching';
   state.reason = '';
   state.last_event_at = at;
   saveState(dir, state);
-  recordThreads(state, payload, posted.id, n);
-  saveState(dir, state);
-  return `posted ${posted.html_url} ${posted.id} ${review.event} ${review.comments.length}`;
+  const url = typeof posted.html_url === 'string' && posted.html_url ? posted.html_url : `${state.pr.url}#pullrequestreview-${posted.id}`;
+  return `posted ${url} ${posted.id} ${event} ${sent.review.comments.length}`;
 }
 
 const VERBS = {
