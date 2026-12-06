@@ -535,7 +535,11 @@ const WATCH_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $me: 
       reviews(first: 100, author: $me) { nodes { databaseId state } }
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { isResolved comments(first: 100) { nodes { databaseId author { login } } } }
+        nodes {
+          isResolved
+          root: comments(first: 1) { nodes { databaseId } }
+          comments(last: 100) { nodes { databaseId author { login } } }
+        }
       }
     }
   }
@@ -581,7 +585,13 @@ function fetchPr(state) {
     head: pr.headRefOid,
     requested: nodes(pr.reviewRequests).some((r) => r.requestedReviewer && r.requestedReviewer.login === state.me),
     reviews: nodes(pr.reviews),
-    threads: threads.filter(Boolean).map((t) => ({ resolved: t.isResolved === true, comments: nodes(t.comments) })),
+    // A thread is known by its first comment. Its comments are the newest 100,
+    // where the new replies are.
+    threads: threads.filter(Boolean).map((t) => ({
+      root: (nodes(t.root)[0] || {}).databaseId,
+      resolved: t.isResolved === true,
+      comments: nodes(t.comments),
+    })),
   };
 }
 
@@ -619,8 +629,7 @@ function diffPr(state, base, pr) {
   }
   const byRoot = new Map();
   for (const t of pr.threads) {
-    const root = t.comments[0];
-    if (root && Number.isSafeInteger(root.databaseId)) byRoot.set(root.databaseId, t);
+    if (Number.isSafeInteger(t.root)) byRoot.set(t.root, t);
   }
   const threads = {};
   for (const mine of state.threads) {
@@ -644,23 +653,33 @@ function diffPr(state, base, pr) {
   return { lines, baseline };
 }
 
+// pastDeadline is true when nothing is pending and 7 days passed since the
+// last event.
+function pastDeadline(watch, state, at) {
+  return !watch.pending.length && Date.parse(at) - Date.parse(state.last_event_at) >= DEADLINE_MS;
+}
+
 // pollOnce runs one poll at `at`, and records what changed. It returns the
 // output that ends the watch, or null to go on. A poll that did not count
-// changes nothing.
+// changes nothing, but the deadline still holds.
 function pollOnce(dir, at, quiet) {
   const watchFile = path.join(dir, 'watch.json');
   const state = loadState(dir);
-  const pr = fetchPr(state);
-  if (pr === null) return null;
   const watch = loadWatch(watchFile);
+  const pr = fetchPr(state);
+  if (pr === null) return pastDeadline(watch, state, at) ? 'DEADLINE' : null;
   const before = JSON.stringify(watch);
   const { lines, baseline } = diffPr(state, watch.baseline, pr);
   watch.baseline = baseline;
   if (lines.length) {
     watch.pending.push(...lines);
     watch.last_change_at = at;
+    // Read the state again after the fetch, and change only last_event_at, so
+    // that a write by the session during the fetch is kept.
+    const fresh = loadState(dir);
+    fresh.last_event_at = at;
+    saveState(dir, fresh);
     state.last_event_at = at;
-    saveState(dir, state);
   }
   const quietFor = watch.last_change_at === null ? Infinity : (Date.parse(at) - Date.parse(watch.last_change_at)) / 1000;
   let out = null;
@@ -669,7 +688,7 @@ function pollOnce(dir, at, quiet) {
     fs.appendFileSync(path.join(dir, 'events.log'), watch.pending.map((l) => `${at} ${l}\n`).join(''), { mode: 0o600 });
     watch.pending = [];
     watch.last_change_at = null;
-  } else if (!watch.pending.length && Date.parse(at) - Date.parse(state.last_event_at) >= DEADLINE_MS) {
+  } else if (pastDeadline(watch, state, at)) {
     out = 'DEADLINE';
   }
   if (JSON.stringify(watch) !== before) writeJSONAtomic(watchFile, watch);

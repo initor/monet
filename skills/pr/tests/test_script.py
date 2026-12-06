@@ -754,6 +754,14 @@ MINE = [(False, [(101, 'reviewer')]), (False, [(102, 'reviewer')])]
 FOREIGN = (False, [(300, 'other'), (301, 'builder')])
 
 
+def gql_thread(resolved, comments, root=None):
+    """One review thread: `comments` are the newest comments that GitHub returns, and `root` is the
+    databaseId of its first comment (by default the first of `comments`)."""
+    return {'isResolved': resolved,
+            'root': {'nodes': [{'databaseId': comments[0][0] if root is None else root}]},
+            'comments': {'nodes': [{'databaseId': cid, 'author': {'login': login}} for cid, login in comments]}}
+
+
 def gql(state='OPEN', draft=False, head=HEAD, requested=(), reviews=(), threads=None, cursor=None):
     """One graphql answer for the PR. `cursor` set means another page of threads follows."""
     threads = MINE + [FOREIGN] if threads is None else threads
@@ -763,10 +771,7 @@ def gql(state='OPEN', draft=False, head=HEAD, requested=(), reviews=(), threads=
         'reviews': {'nodes': [{'databaseId': rid, 'state': s} for rid, s in reviews]},
         'reviewThreads': {
             'pageInfo': {'hasNextPage': cursor is not None, 'endCursor': cursor},
-            'nodes': [{'isResolved': resolved,
-                       'comments': {'nodes': [{'databaseId': cid, 'author': {'login': login}}
-                                              for cid, login in comments]}}
-                      for resolved, comments in threads]},
+            'nodes': [gql_thread(*t) for t in threads]},
     }}}})
 
 
@@ -1049,6 +1054,42 @@ class WatchCommand(unittest.TestCase):
                     {'match': 'api graphql', 'stdout': gql(head='beef99', threads=many, cursor='CUR1')})
         self.assertEqual(self.watch(10), 'PENDING\n')
         self.assertEqual(self.watch_file.read_bytes(), watch)
+
+    def test_reply_is_seen_on_a_long_thread(self):
+        # Thread 101 has more than 100 comments: GitHub returns its newest 100, and the root apart.
+        self.edit_state(threads=[dict(thread(101, 'blocker', 'open'), last_reply_seen=5098)])
+        newest = [(5000 + i, 'builder' if i % 2 else 'reviewer') for i in range(99)] + [(9999, 'builder')]
+        self.answer(threads=[(False, newest, 101)])
+        self.assertEqual(self.watch(0), 'PENDING\n')
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'],
+                         ['REPLY 101 9999 builder'])
+        (call,) = self.graphql_calls()
+        query = ' '.join(call)
+        self.assertIn('root: comments(first: 1)', query)
+        self.assertIn('comments(last: 100)', query)
+        self.assertNotIn('comments(first: 100)', query)
+
+    def test_deadline_fires_when_gh_keeps_failing(self):
+        week = 7 * 24 * 3600
+        self.answer({'match': 'api graphql', 'stdout': '', 'code': 1})
+        # No watch file yet: it stays absent.
+        self.assertEqual(self.watch(week - 1), 'PENDING\n')
+        self.assertEqual(self.watch(week), 'DEADLINE\n')
+        self.assertFalse(self.watch_file.exists())
+        # With a baseline, the file stays byte-equal, and the loop ends too.
+        self.answer()
+        self.baseline()
+        before = (self.watch_file.read_bytes(), self.state_file.read_bytes())
+        self.answer({'match': 'api graphql', 'stdout': '', 'code': 1})
+        self.assertEqual(self.watch(week), 'DEADLINE\n')
+        self.assertEqual(self.watch(week, once=False, poll='0.05'), 'DEADLINE\n')
+        self.assertEqual((self.watch_file.read_bytes(), self.state_file.read_bytes()), before)
+        # Pending lines hold the deadline off, also when the poll fails.
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.answer({'match': 'api graphql', 'stdout': '', 'code': 1})
+        self.edit_state(last_event_at=NOW)
+        self.assertEqual(self.watch(week + 10), 'PENDING\n')
 
     def test_deadline_after_seven_days(self):
         week = 7 * 24 * 3600
