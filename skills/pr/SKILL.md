@@ -1,7 +1,7 @@
 ---
 name: pr
 description: Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge. Drafts copy-paste-ready comments with GitHub permalinks. Posts nothing until the user says "post all", then posts every comment as one COMMENT review. For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run's wave PRs, use gang instead.
-argument-hint: "<pr-url> [--domain <expertise>] [--agents <N>] [--model <model>]"
+argument-hint: "<pr-url> [--html] [--domain <expertise>] [--agents <N>] [--model <model>]"
 allowed-tools:
   - Read
   - Bash
@@ -51,8 +51,9 @@ PR URL: $ARGUMENTS
 Parse `$ARGUMENTS` for:
 
 - A full GitHub PR URL: the positional argument, or the first URL-like argument. Step 1 validates it, and asks for one when `$ARGUMENTS` is empty or holds no valid URL.
-- `--domain <expertise>` (for example, `--domain "distributed systems"`): when given, Step 2 skips the domain prompt.
-- `--agents <N>` (for example, `--agents 5`): when given, Step 2 skips the agent count prompt.
+- `--html`: Step 7 also renders the review as an HTML page. Without it, the review stays in the chat.
+- `--domain <expertise>` (for example, `--domain "distributed systems"`): recorded as `domain`. Without it, Step 4 derives the domain from the diff.
+- `--agents <N>` (for example, `--agents 5`): recorded as `agent_count`. Default: 3.
 - `--model <model>`: recorded as `agent_model`. Accepted values: `opus`, `sonnet`, `haiku`. Default: `opus`.
 
 ## Preconditions
@@ -65,11 +66,11 @@ Accept a full GitHub PR URL (e.g. `https://github.com/org/repo/pull/123`). Parse
 
 ## Step 2: Gather review configuration
 
-- **Domain expertise**: if `--domain` not provided, AskUserQuestion: "What domain expertise should reviewers have? (e.g. distributed systems, kubernetes controllers, java concurrency)". Allow a domain or "general".
-- **Agent count**: if `--agents` not provided, AskUserQuestion: "How many parallel review agents? (default: 3)". Accept a number or use 3.
+- **Domain expertise**: use `--domain` as `domain` if provided. Otherwise leave `domain` unset: Step 4 derives it from the diff.
+- **Agent count**: use `--agents` as `agent_count` if provided. Without `--agents`, use 3.
 - **Model**: use `--model` / `agent_model` if provided, else `opus`. Accepted: `opus`, `sonnet`, `haiku` (map directly to the Agent tool's `model`).
 
-Record `domain`, `agent_count`, `agent_model`.
+Record `domain` (when given), `agent_count`, `agent_model`. Ask nothing here.
 
 ## Step 3: Checkout and gather PR metadata
 
@@ -95,9 +96,18 @@ gh pr view <number> --json title,body,author,baseRefName,headRefName,url,headRef
 
 Extract title, author, base/head branch, `headRefOid` (head SHA), changed files, additions/deletions, and commits. Construct the base blob URL `https://github.com/owner/repo/blob/<headRefOid>/`.
 
+Make the output directory now. Step 7 (with `--html`) and Step 9 both use it:
+
+```bash
+if [ -d .planning ]; then OUT=".planning/tmp/review/<number>"; else OUT="${TMPDIR:-/tmp}/monet-review-owner-repo-<number>"; fi
+mkdir -p "$OUT"
+```
+
 ## Step 4: Collect the diff and assign files to agents
 
 Collect with `gh pr diff <number>`. If very large (>2000 lines), sample strategically and read full context per file.
+
+If `domain` is not set, derive it now from the languages and paths of the diff, and say which one you chose.
 
 Split changed files into `agent_count` roughly equal groups. **Prioritization (applies to both sampling and assignment): non-test/non-generated files first, logic-heavy files over config/docs, balance groups by diff size rather than file count.** Each group receives its files, their full diff, the PR metadata, the `domain` context, and the review dimensions.
 
@@ -161,16 +171,11 @@ Use `#L<start>-L<end>` for multi-line spans. Tone (see Tone rules) applies to ev
 - [ ] repo code references are bare permalinks on their own line; external references (docs, RFCs, blogs) are `[text](url)` markdown links
 - [ ] no file/line, category, or severity text inside the body
 
-## Step 7: Visualize with monet:paint
+## Step 7: Visualize with monet:paint, only with --html
 
-Invoke `monet:paint` via the Skill tool; it harvests the review data already in session context (comments, PR metadata, summary). When paint asks where to save, prefer `.planning/tmp/review/<number>/`; if `.planning` does not exist in this repo, fall back to a session temp dir:
+Skip this step unless `--html` was given.
 
-```bash
-if [ -d .planning ]; then OUT=".planning/tmp/review/<number>"; else OUT="${TMPDIR:-/tmp}/monet-review-owner-repo-<number>"; fi
-mkdir -p "$OUT"
-```
-
-Pass `$OUT` to paint. Do NOT invoke the playground skill.
+Invoke `monet:paint` via the Skill tool; it harvests the review data already in session context (comments, PR metadata, summary). When paint asks where to save, use `$OUT`, the directory Step 3 made. Do NOT invoke the playground skill.
 
 **Comment panels are non-negotiable in the rendered page: raw, not rendered.** Instruct paint to render every finding with the **Copy panel** component from its `reference/base.md` (`.copy-panel`: markup, CSS, and copy-button JS are all defined there; use them as-is, don't improvise a panel). Per that component's contract: the header carries file/line permalink, category, and severity as UI chrome only (pills and a link, never pasted text), and the `<pre>` body holds the literal `draft_comment` verbatim as raw markdown: `​```suggestion` fences visible as text, repo permalinks as bare URLs, nothing parsed or prettified into title/prose/code-box elements. GitHub renders it after paste; this page must not. The copy button then yields the body byte for byte, so what the user sees is exactly what lands in the GitHub comment box.
 
@@ -179,6 +184,8 @@ Build the panels from the raw `draft_comment` strings gathered in Step 6, groupe
 ## Step 8: Present summary and wait for "post all"
 
 Present in chat a short summary: PR `#<number>: <title>`, author, a verdict (Approve / Approve with Comments / Request Changes / Comment Only), the PR's strengths (always acknowledge good work), the top 1-3 concerns if any, and stats (`<N>` comments: blockers/suggestions/nits). Also show the `review_body`: one short sentence, written under the Voice rules, that Step 9 posts as the review's top-level text.
+
+List every `draft_comment` in the chat, grouped by severity, each with its file and line.
 
 Then state: "Review complete. No comments have been posted to the PR. Say 'post all' to post every comment above as one review, or tell me which to edit or drop first."
 
@@ -190,7 +197,7 @@ Run this step only after the user says "post all". Every comment from Step 6 goe
 
 1. **Re-check the head.** Run `gh pr view <number> --repo owner/repo --json state,headRefOid`. If the PR is no longer `OPEN`, or `headRefOid` differs from the one recorded in Step 3, post nothing: say the PR moved, and offer to re-run the review against the new head (the anchors and permalinks point at the old commit).
 2. **Re-check the thread.** Read what was said since the review started: `gh api repos/owner/repo/pulls/<number>/comments --paginate` for inline comments, and `gh pr view <number> --repo owner/repo --json reviews,comments` for reviews and the conversation. If a draft repeats a point already raised on the same lines, or the thread changed what a draft should say, post nothing: list those drafts, edit or drop them as the user directs, and wait for a fresh "post all".
-3. **Post one review.** Build the payload with `python3` and `json.dumps` (or `jq`) so newlines and backticks in comment bodies survive, and write it to `$OUT/review.json` in Step 7's directory. Set `commit_id` to the Step 3 `headRefOid` and `body` to the Step 8 `review_body`. Add one entry per comment: `path` and `line` from its `location`, `start_line` as well for a span, `side` (and `start_side` for a span) `RIGHT` for added or context lines and `LEFT` for removed ones, and `body` set to the `draft_comment` byte for byte.
+3. **Post one review.** Build the payload with `python3` and `json.dumps` (or `jq`) so newlines and backticks in comment bodies survive, and write it to `$OUT/review.json`, in the directory Step 3 made. Set `commit_id` to the Step 3 `headRefOid` and `body` to the Step 8 `review_body`. Add one entry per comment: `path` and `line` from its `location`, `start_line` as well for a span, `side` (and `start_side` for a span) `RIGHT` for added or context lines and `LEFT` for removed ones, and `body` set to the `draft_comment` byte for byte.
 
    ```json
    {

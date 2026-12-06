@@ -34,9 +34,10 @@ class PrPort(unittest.TestCase):
     def test_frontmatter_folds_command(self):
         meta = self.skill.frontmatter
         self.assertEqual(meta['name'], 'pr')
-        self.assertEqual(meta['argument-hint'], '<pr-url> [--domain <expertise>] [--agents <N>] [--model <model>]')
+        self.assertEqual(meta['argument-hint'],
+                         '<pr-url> [--html] [--domain <expertise>] [--agents <N>] [--model <model>]')
         args = section(self.skill.body, 'Arguments')
-        for needle in ('$ARGUMENTS', 'PR URL', '`--domain <expertise>`', '`--agents <N>`',
+        for needle in ('$ARGUMENTS', 'PR URL', '`--html`', '`--domain <expertise>`', '`--agents <N>`',
                        '`--model <model>`', '`agent_model`', 'Default: `opus`.'):
             self.assertIn(needle, args)
         self.assertEqual(git('ls-files', 'import/skills/pr', 'import/commands/monet/pr.md'), '')
@@ -51,9 +52,28 @@ class PrPort(unittest.TestCase):
         self.assertNotRegex(self.text, r'voice/SKILL\.md|skills/voice|CLAUDE_SKILL_DIR')
 
     def test_paints_by_name(self):
-        step = section(self.skill.body, 'Step 7: Visualize with monet:paint')
+        step = section(self.skill.body, 'Step 7: Visualize with monet:paint, only with --html')
+        self.assertIn('Skip this step unless `--html` was given.', step)
         self.assertIn('Invoke `monet:paint` via the Skill tool', step)
         self.assertNotRegex(self.text, r'paint/SKILL\.md')
+
+    def test_asks_no_setup_question(self):
+        step = section(self.skill.body, 'Step 2: Gather review configuration')
+        self.assertNotIn('AskUserQuestion', step)
+        self.assertIn('Without `--agents`, use 3.', step)
+        diff = section(self.skill.body, 'Step 4: Collect the diff and assign files to agents')
+        self.assertIn('If `domain` is not set, derive it now from the languages and paths of the diff, '
+                      'and say which one you chose.', diff)
+
+    def test_drafts_show_in_the_chat(self):
+        step = section(self.skill.body, 'Step 8: Present summary and wait for "post all"')
+        self.assertIn('List every `draft_comment` in the chat, grouped by severity, each with its file and line.',
+                      step)
+
+    def test_output_dir_is_made_in_step_3(self):
+        self.assertIn('mkdir -p "$OUT"', section(self.skill.body, 'Step 3: Checkout and gather PR metadata'))
+        self.assertNotIn('mkdir -p "$OUT"',
+                         section(self.skill.body, 'Step 7: Visualize with monet:paint, only with --html'))
 
     def test_user_config_fallbacks(self):
         self.assertNotIn('${user_config', self.text)
