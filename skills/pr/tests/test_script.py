@@ -291,5 +291,347 @@ class StateCommands(unittest.TestCase):
         self.assertEqual([p for p in self.tmp.rglob('*.tmp')], [])
 
 
+HEAD = 'c0ffee1234'
+REVIEW_URL = URL + '#pullrequestreview-900'
+POSTED = json.dumps({'id': 900, 'html_url': REVIEW_URL, 'state': 'COMMENTED'})
+BLOCKER = {'path': 'a.go', 'line': 7, 'side': 'RIGHT', 'body': 'This drops the error.'}
+NIT = {'path': 'b.go', 'line': 9, 'side': 'RIGHT', 'body': 'nit: a shorter name reads better.'}
+
+
+def thread(tid, severity, status):
+    return {'id': tid, 'path': 'x.go', 'line': tid, 'severity': severity, 'round': 1, 'status': status,
+            'last_reply_seen': 0, 'pushbacks': 0}
+
+
+@unittest.skipUnless(NODE, 'node is not on PATH')
+class PostCommand(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / 'state'
+        self.dir.mkdir()
+        self.state_file = self.dir / 'state.json'
+        self.payload_file = self.tmp / 'payload.json'
+        self.write_state(self.base_state())
+        self.routes()
+
+    def base_state(self):
+        return {
+            'version': 1,
+            'pr': {'owner': 'o', 'repo': 'r', 'number': 12, 'url': URL, 'author': 'builder'},
+            'me': 'reviewer',
+            'mode': {'confirm': False, 'html': False},
+            'config': {'domain': '', 'agents': 3, 'model': 'opus'},
+            'skill_dir': '/skills/pr',
+            'driver': {'session': 'sess-1', 'name': '', 'at': NOW},
+            'origin_session': 'sess-1',
+            'status': 'reviewing',
+            'reason': '',
+            'sampled': False,
+            'reviewed_head': '',
+            'last_event_at': '2026-12-05T09:00:00Z',
+            'rounds': [], 'threads': [], 'replies': [], 'decisions': [],
+        }
+
+    def routes(self, view=None, login='reviewer', reviews='[]', comments='[]', first=()):
+        """Install the fake gh. `first` routes come before the default ones."""
+        pr = {'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'author': {'login': 'builder'}}
+        pr.update(view or {})
+        self.gh_env = fakegh.install(self.tmp, [
+            *first,
+            {'match': 'reviews/900/comments', 'stdout': comments},
+            {'match': '--method POST', 'stdout': POSTED},
+            {'match': 'pulls/12/reviews --paginate', 'stdout': reviews},
+            {'match': 'api user', 'stdout': login + '\n'},
+            {'match': 'pr view 12', 'stdout': json.dumps(pr)},
+        ])
+
+    def run_pr(self, *args, code=0, now=NOW):
+        env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CODE_SESSION_ID', 'MONET_PR_NOW')}
+        env.update(self.gh_env)
+        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': now})
+        proc = subprocess.run([NODE, str(SCRIPT), *args], capture_output=True, text=True, env=env,
+                              timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc
+
+    def state(self):
+        return json.loads(self.state_file.read_text(encoding='utf-8'))
+
+    def write_state(self, state):
+        self.state_file.write_text(json.dumps(state), encoding='utf-8')
+
+    def edit_state(self, **fields):
+        state = self.state()
+        state.update(fields)
+        self.write_state(state)
+
+    def payload(self, event='COMMENT', comments=(BLOCKER, NIT), severities=('blocker', 'nit'), body='Two notes.'):
+        payload = {'review': {'commit_id': HEAD, 'event': event, 'body': body, 'comments': list(comments)},
+                   'meta': [{'severity': s, 'category': 'correctness'} for s in severities]}
+        self.payload_file.write_text(json.dumps(payload), encoding='utf-8')
+        return payload
+
+    def post(self, *extra, code=0, now=NOW):
+        return self.run_pr('post', '--dir', str(self.dir), '--payload', str(self.payload_file), *extra,
+                           code=code, now=now)
+
+    def posts(self):
+        return [c for c in fakegh.calls(self.tmp) if '--method' in c]
+
+    def posted_comments(self):
+        """The comments GitHub returns for review 900, as two pages."""
+        return (json.dumps([{'id': 5001, 'path': 'a.go', 'line': 7, 'body': BLOCKER['body']}])
+                + json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]))
+
+    def assert_refused(self, proc, before):
+        self.assertTrue(proc.stdout.startswith('refused: '), proc.stdout)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state(), before)
+
+    def test_post_refuses_another_driver(self):
+        self.payload()
+        for driver in ({'session': 'sess-2', 'name': '', 'at': NOW}, None):
+            with self.subTest(driver=driver):
+                self.edit_state(driver=driver)
+                before = self.state()
+                self.post(code=4)
+                self.assertEqual(fakegh.calls(self.tmp), [])
+                self.assertEqual(self.state(), before)
+
+    def test_post_needs_confirmed_under_confirm(self):
+        self.payload()
+        self.edit_state(mode={'confirm': True, 'html': False})
+        before = self.state()
+        proc = self.post(code=7)
+        self.assert_refused(proc, before)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+        self.post('--confirmed')
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_post_refuses_another_account(self):
+        self.payload()
+        self.routes(login='someone')
+        before = self.state()
+        self.post(code=5)
+        self.assertEqual(fakegh.calls(self.tmp), [['api', 'user', '--jq', '.login']])
+        self.assertEqual(self.state(), before)
+
+    def test_post_refuses_a_moved_head(self):
+        self.payload()
+        self.routes(view={'headRefOid': 'beef99'})
+        before = self.state()
+        proc = self.post(code=6)
+        self.assertEqual(proc.stdout, 'moved OPEN beef99\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state(), before)
+
+    def test_post_refuses_a_closed_pr(self):
+        self.payload()
+        for pr_state in ('CLOSED', 'MERGED'):
+            with self.subTest(state=pr_state):
+                self.routes(view={'state': pr_state})
+                before = self.state()
+                proc = self.post(code=6)
+                self.assertEqual(proc.stdout, f'moved {pr_state} {HEAD}\n')
+                self.assertEqual(self.posts(), [])
+                self.assertEqual(self.state(), before)
+
+    def test_approve_refused_when(self):
+        cases = {
+            'sampled': ({'sampled': True}, {}, [], ('nit',)),
+            'delta sampled': ({}, {}, ['--delta-sampled'], ('nit',)),
+            'delta blockers': ({}, {}, ['--delta-blockers', '1'], ('nit',)),
+            'draft': ({}, {'isDraft': True}, [], ('nit',)),
+            'author is me': ({}, {'author': {'login': 'reviewer'}}, [], ('nit',)),
+            'open blocker thread': ({'threads': [thread(101, 'blocker', 'open')]}, {}, [], ('nit',)),
+            'pushed-back suggestion thread': ({'threads': [thread(102, 'suggestion', 'pushed-back')]}, {}, [],
+                                              ('nit',)),
+            'escalated thread': ({'threads': [thread(103, 'nit', 'escalated')]}, {}, [], ('nit',)),
+            'blocker in the payload': ({}, {}, [], ('blocker',)),
+            'suggestion in round 1': ({}, {}, [], ('suggestion',)),
+        }
+        for name, (fields, view, flags, severities) in cases.items():
+            with self.subTest(reason=name):
+                self.write_state(self.base_state())
+                self.edit_state(**fields)
+                self.routes(view=view)
+                self.payload(event='APPROVE', comments=(NIT,), severities=severities)
+                before = self.state()
+                self.assert_refused(self.post(*flags, code=7), before)
+
+    def test_approve_with_nits_only_posts(self):
+        self.payload(event='APPROVE', comments=(NIT,), severities=('nit',), body='The retry loop is clear.')
+        self.routes(comments=json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]))
+        proc = self.post()
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 APPROVE 1\n')
+        sent = json.loads((self.dir / 'round-1.review.json').read_text(encoding='utf-8'))
+        self.assertEqual(sent['event'], 'APPROVE')
+        self.assertEqual([t['severity'] for t in self.state()['threads']], ['nit'])
+
+    def test_approve_round_one_refuses_a_suggestion(self):
+        self.payload(event='APPROVE', comments=(NIT,), severities=('suggestion',))
+        before = self.state()
+        proc = self.post(code=7)
+        self.assert_refused(proc, before)
+        self.assertIn('suggestion', proc.stdout)
+
+    def test_comment_review_posts_and_records_threads(self):
+        payload = self.payload()
+        self.routes(comments=self.posted_comments())
+        proc = self.post()
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+        review_file = self.dir / 'round-1.review.json'
+        self.assertEqual(fakegh.calls(self.tmp), [
+            ['api', 'user', '--jq', '.login'],
+            ['pr', 'view', '12', '--repo', 'o/r', '--json', 'state,isDraft,headRefOid,author'],
+            ['api', '--method', 'POST', 'repos/o/r/pulls/12/reviews', '--input', str(review_file)],
+            ['api', 'repos/o/r/pulls/12/reviews/900/comments', '--paginate'],
+        ])
+        self.assertEqual(json.loads((self.dir / 'round-1.json').read_text(encoding='utf-8')), payload)
+        self.assertEqual(json.loads(review_file.read_text(encoding='utf-8')), payload['review'])
+        state = self.state()
+        self.assertEqual(state['rounds'], [{
+            'n': 1, 'head': HEAD, 'started_at': NOW, 'delta_blockers': 0, 'delta_sampled': False,
+            'review_id': 900, 'event': 'COMMENT', 'posted_at': NOW,
+        }])
+        self.assertEqual(state['threads'], [
+            {'id': 5001, 'path': 'a.go', 'line': 7, 'severity': 'blocker', 'round': 1, 'status': 'open',
+             'last_reply_seen': 0, 'pushbacks': 0},
+            {'id': 5002, 'path': 'b.go', 'line': 9, 'severity': 'nit', 'round': 1, 'status': 'open',
+             'last_reply_seen': 0, 'pushbacks': 0},
+        ])
+        self.assertEqual((state['status'], state['reviewed_head'], state['last_event_at']),
+                         ('watching', HEAD, NOW))
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ['round-1.json', 'round-1.review.json', 'state.json'])
+
+    def test_approve_sets_approved(self):
+        # Round 2: the blocker of round 1 is fixed, and a new suggestion rides in the approval.
+        self.edit_state(rounds=[{'n': 1, 'head': 'old1', 'started_at': '2026-12-05T08:00:00Z',
+                                 'delta_blockers': 0, 'delta_sampled': False, 'review_id': 800,
+                                 'event': 'COMMENT', 'posted_at': '2026-12-05T08:01:00Z'}],
+                        threads=[thread(101, 'blocker', 'fixed')])
+        self.payload(event='APPROVE', comments=(NIT,), severities=('suggestion',))
+        self.routes(comments=json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]))
+        proc = self.post('--delta-blockers', '0')
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 APPROVE 1\n')
+        state = self.state()
+        self.assertEqual(state['status'], 'approved')
+        self.assertEqual([(r['n'], r['review_id'], r['event']) for r in state['rounds']],
+                         [(1, 800, 'COMMENT'), (2, 900, 'APPROVE')])
+        self.assertEqual([(t['id'], t['severity'], t['round']) for t in state['threads']],
+                         [(101, 'blocker', 1), (5002, 'suggestion', 2)])
+        self.assertTrue((self.dir / 'round-2.review.json').exists())
+
+    def test_github_422_records_nothing(self):
+        self.payload()
+        rejected = '{"message":"Validation Failed","errors":["Line could not be resolved"]}'
+        other = [{'id': 7, 'user': {'login': 'reviewer'}, 'commit_id': 'old1', 'body': 'Two notes.',
+                  'submitted_at': '2026-12-05T10:05:00Z', 'html_url': URL + '#pullrequestreview-7'}]
+        self.routes(reviews=json.dumps(other), comments=self.posted_comments(),
+                    first=[{'match': '--method POST', 'stdout': rejected, 'code': 1, 'once': True}])
+        before = self.state()
+        proc = self.post(code=8)
+        self.assertIn('Validation Failed', proc.stdout)
+        state = self.state()
+        self.assertEqual(state['rounds'], [{
+            'n': 1, 'head': HEAD, 'started_at': NOW, 'delta_blockers': 0, 'delta_sampled': False,
+            'review_id': None, 'event': None, 'posted_at': None,
+        }])
+        del state['rounds']
+        del before['rounds']
+        self.assertEqual(state, before)
+        # The next post finds no review of this round on GitHub, so it posts again.
+        proc = self.post(now='2026-12-05T10:10:00Z')
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+        self.assertEqual(len(self.posts()), 2)
+        self.assertIn(['api', 'repos/o/r/pulls/12/reviews', '--paginate'], fakegh.calls(self.tmp))
+        state = self.state()
+        self.assertEqual([(r['n'], r['review_id'], r['started_at']) for r in state['rounds']],
+                         [(1, 900, NOW)])
+
+    def started_round(self):
+        self.edit_state(rounds=[{'n': 1, 'head': HEAD, 'started_at': '2026-12-05T09:30:00Z',
+                                 'delta_blockers': 0, 'delta_sampled': False, 'review_id': None,
+                                 'event': None, 'posted_at': None}])
+
+    def test_crashed_round_adopts_its_review(self):
+        self.payload()
+        self.started_round()
+        reviews = [
+            [{'id': 899, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'other',
+              'submitted_at': '2026-12-05T09:40:00Z', 'html_url': URL + '#pullrequestreview-899'}],
+            [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
+              'submitted_at': '2026-12-05T09:31:00Z', 'html_url': REVIEW_URL}],
+        ]
+        self.routes(reviews=''.join(json.dumps(page) for page in reviews), comments=self.posted_comments())
+        proc = self.post()
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+        self.assertEqual(self.posts(), [])
+        state = self.state()
+        self.assertEqual((state['rounds'][0]['review_id'], state['rounds'][0]['event']), (900, 'COMMENT'))
+        self.assertEqual([t['id'] for t in state['threads']], [5001, 5002])
+        self.assertEqual(state['status'], 'watching')
+
+    def test_hand_written_review_is_not_adopted(self):
+        self.payload()
+        self.started_round()
+        reviews = [
+            # The owner's own review in the GitHub UI, at the same commit, with another body.
+            {'id': 801, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Looks fine to me.',
+             'submitted_at': '2026-12-05T09:45:00Z'},
+            # The same body, but submitted before the round began.
+            {'id': 802, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
+             'submitted_at': '2026-12-05T09:00:00Z'},
+            # The same body and commit, by another user.
+            {'id': 803, 'user': {'login': 'builder'}, 'commit_id': HEAD, 'body': 'Two notes.',
+             'submitted_at': '2026-12-05T09:45:00Z'},
+        ]
+        self.routes(reviews=json.dumps(reviews), comments=self.posted_comments())
+        self.post()
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.state()['rounds'][0]['review_id'], 900)
+        self.assertEqual(len(self.state()['rounds']), 1)
+
+    def test_payload_lengths_must_match(self):
+        self.payload(severities=('blocker',))
+        before = self.state()
+        self.post(code=2)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+        for text in ('{not json', '[]', '{"review": {}, "meta": []}'):
+            with self.subTest(text=text):
+                self.payload_file.write_text(text, encoding='utf-8')
+                self.post(code=2)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+        # An event other than APPROVE or COMMENT is a usage error, and nothing is posted.
+        self.payload(event='REQUEST_CHANGES')
+        self.post(code=2)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state(), before)
+
+    def test_ready_lists_every_reason(self):
+        self.edit_state(sampled=True, threads=[thread(101, 'blocker', 'open'),
+                                               thread(102, 'suggestion', 'pushed-back'),
+                                               thread(103, 'nit', 'escalated'),
+                                               thread(104, 'nit', 'open')])
+        self.routes(view={'isDraft': True, 'author': {'login': 'reviewer'}})
+        before = self.state()
+        proc = self.run_pr('ready', '--dir', str(self.dir), '--delta-blockers', '2', '--delta-sampled')
+        self.assertEqual(proc.stdout, 'hold: diff sampled; delta sampled; delta blockers 2; draft; author is me; '
+                         'thread 101 blocker open; thread 102 suggestion pushed-back; thread 103 escalated\n')
+        self.assertEqual(fakegh.calls(self.tmp),
+                         [['pr', 'view', '12', '--repo', 'o/r', '--json', 'state,isDraft,headRefOid,author']])
+        self.assertEqual(self.state(), before)
+
+    def test_ready_when_clear(self):
+        self.edit_state(threads=[thread(101, 'blocker', 'fixed'), thread(102, 'suggestion', 'accepted'),
+                                 thread(103, 'nit', 'open'), thread(104, 'nit', 'pushed-back')])
+        proc = self.run_pr('ready', '--dir', str(self.dir), '--delta-blockers', '0')
+        self.assertEqual(proc.stdout, 'ready\n')
+        self.run_pr('ready', '--dir', str(self.dir), '--delta-blockers', 'x', code=2)
+
+
 if __name__ == '__main__':
     unittest.main()
