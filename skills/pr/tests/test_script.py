@@ -1281,6 +1281,7 @@ REPLY_URL = URL + '#discussion_r7001'
 # would change: a leading @, quotes, $( ), a backslash, and non-ASCII letters.
 REPLY_TEXT = ('@builder the error is still dropped on the retry path.\n\n"$(rm -rf x)" `code` \\n '
               + chr(0xe9) + chr(0x4e2d) + chr(0x1f600) + '\n')
+OTHER_TEXT = 'On second thought: the retry path also needs a test.\n'
 
 
 @unittest.skipUnless(NODE, 'node is not on PATH')
@@ -1478,6 +1479,63 @@ class ReplyCommand(unittest.TestCase):
         self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
         self.assertEqual(len(self.posts()), 1)
         self.assertEqual(self.state()['replies'], [recorded, dict(self.pending(), id=7001)])
+
+    def first_send_fails(self):
+        """Send REPLY_TEXT on thread 101 at NOW, with a POST that fails, so that its entry stays pending.
+        Then the body file holds OTHER_TEXT, the text of the retry."""
+        self.routes(first=[{'match': '--method POST', 'stdout': '{"message":"Bad Gateway"}', 'code': 1}])
+        self.reply(code=8)
+        self.assertEqual(self.state()['replies'], [self.pending(at=NOW)])
+        self.body_file.write_bytes(OTHER_TEXT.encode('utf-8'))
+
+    def test_changed_retry_adopts_the_reply_that_arrived(self):
+        self.first_send_fails()
+        # The first send did reach GitHub, which gives the body back with CRLF and no last newline. It is
+        # the newest comment of the thread.
+        returned = REPLY_TEXT.rstrip('\n').replace('\n', '\r\n')
+        self.routes(comments=json.dumps([self.comment(5900, login='builder', created='2026-12-05T09:50:00Z'),
+                                         self.comment(6991, body=returned, created=NOW),
+                                         self.comment(6999, to=102, login='builder', created=NOW)]))
+        proc = self.reply('--pushback', now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at=NOW), id=6991)])
+        self.assertEqual((state['threads'][0]['status'], state['threads'][0]['pushbacks']), ('pushed-back', 1))
+
+    def test_changed_retry_posts_when_the_first_send_never_arrived(self):
+        self.first_send_fails()
+        self.routes(comments=json.dumps([self.comment(5900, login='builder', created='2026-12-05T09:50:00Z')]))
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        (post,) = self.posts()
+        self.assertEqual(json.loads(Path(post[5]).read_text(encoding='utf-8')), {'body': OTHER_TEXT})
+        self.assertEqual(self.state()['replies'], [
+            {'thread': 101, 'sha256': sha256(OTHER_TEXT), 'pending_at': '2026-12-05T10:05:00Z', 'id': 7001}])
+
+    def test_new_reply_after_a_newer_comment_is_posted(self):
+        self.first_send_fails()
+        # The author answered the first reply, so the new text answers a new state of the thread.
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {REPLY_URL} 7001\n')
+        (post,) = self.posts()
+        self.assertEqual(json.loads(Path(post[5]).read_text(encoding='utf-8')), {'body': OTHER_TEXT})
+        self.assertEqual(self.state()['replies'], [
+            dict(self.pending(at=NOW), id=6991),
+            {'thread': 101, 'sha256': sha256(OTHER_TEXT), 'pending_at': '2026-12-05T10:05:00Z', 'id': 7001}])
+
+    def test_same_text_retry_adopts_after_a_newer_comment(self):
+        # A retry with the text that was sent keeps its behavior: it adopts, and never posts that text twice.
+        self.first_send_fails()
+        self.body_file.write_bytes(REPLY_TEXT.encode('utf-8'))
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state()['replies'], [dict(self.pending(at=NOW), id=6991)])
 
     def test_reply_to_an_unknown_thread(self):
         before = self.state()

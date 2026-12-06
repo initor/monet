@@ -550,27 +550,82 @@ function sameText(a, b) {
   return norm(a) === norm(b);
 }
 
-// findReplied returns the reply that GitHub already holds for a pending entry:
-// by `me`, on the thread of the entry, with the text that was sent, created
-// after the entry was written, and not recorded by any entry. The time rule is
-// the one of findPosted. `body` is the text whose hash the entry holds.
-function findReplied(state, entry, body) {
-  const pendingAt = Date.parse(entry.pending_at);
-  if (Number.isNaN(pendingAt)) throw new RelayError(3, `pr: a reply on thread ${entry.thread} has a bad pending_at`);
+function sha256(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function isPending(entry) {
+  return entry.id === null || entry.id === undefined;
+}
+
+// replyInput is the JSON file that gh sends for a reply: one per thread and text.
+function replyInput(dir, thread, sha) {
+  return path.join(dir, `reply-${thread}-${sha.slice(0, 16)}.json`);
+}
+
+// sentText returns the text that a pending entry sent, from its input file, or
+// null when that file is gone or holds another text.
+function sentText(dir, entry) {
+  try {
+    const sent = JSON.parse(fs.readFileSync(replyInput(dir, entry.thread, entry.sha256), 'utf8'));
+    if (sent && typeof sent.body === 'string' && sha256(sent.body) === entry.sha256) return sent.body;
+  } catch (e) { /* no file: the hash alone is compared */ }
+  return null;
+}
+
+// resolvePending looks on GitHub, with one read of the comments, for the reply
+// that each pending entry of the thread sent: by `me`, on the thread, with the
+// text of the entry, created after the entry was written (the time rule of
+// findPosted), and not recorded by any entry. A found entry gets the id of
+// its comment. An entry that is not found never reached GitHub and is removed,
+// except the one with the text of this run, which this run sends again.
+// It returns the entry whose comment answers this run (the one with the same
+// text, else the newest comment of the thread when it is ours), and the entry
+// to send again; both null when there is nothing of the kind.
+function resolvePending(dir, state, thread, body, sha) {
+  const pending = state.replies.filter((r) => r && r.thread === thread && isPending(r));
+  if (!pending.length) return { adopted: null, resend: null };
+  for (const entry of pending) {
+    if (Number.isNaN(Date.parse(entry.pending_at))) {
+      throw new RelayError(3, `pr: a reply on thread ${thread} has a bad pending_at`);
+    }
+  }
   const { owner, repo, number } = state.pr;
-  const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/comments`, '--paginate']);
-  const since = Math.floor(pendingAt / 1000) * 1000 - SKEW_MS;
+  const comments = parsePages(gh(['api', `repos/${owner}/${repo}/pulls/${number}/comments`, '--paginate']),
+    'review comments').filter((c) => c && c.in_reply_to_id === thread && Number.isSafeInteger(c.id));
+  const newest = comments.reduce((top, c) => Math.max(top, c.id), 0);
   const recorded = new Set(state.replies.map((r) => r && r.id).filter((id) => id !== null && id !== undefined));
-  return parsePages(text, 'review comments').find((c) => c && c.user && c.user.login === state.me
-    && c.in_reply_to_id === entry.thread && !recorded.has(c.id)
-    && typeof c.body === 'string' && sameText(c.body, body)
-    && typeof c.created_at === 'string' && Date.parse(c.created_at) >= since) || null;
+  let same = null;
+  let last = null;
+  let resend = null;
+  for (const entry of pending) {
+    const text = entry.sha256 === sha ? body : sentText(dir, entry);
+    const since = Math.floor(Date.parse(entry.pending_at) / 1000) * 1000 - SKEW_MS;
+    const found = comments.find((c) => c.user && c.user.login === state.me && !recorded.has(c.id)
+      && typeof c.body === 'string' && (text === null ? sha256(c.body) === entry.sha256 : sameText(c.body, text))
+      && typeof c.created_at === 'string' && Date.parse(c.created_at) >= since);
+    if (found) {
+      entry.id = found.id;
+      recorded.add(found.id);
+      const hit = { entry, comment: found };
+      if (entry.sha256 === sha) same = hit;
+      if (!last || found.id > last.comment.id) last = hit;
+    } else if (entry.sha256 === sha && !resend) {
+      resend = entry;
+    } else {
+      state.replies.splice(state.replies.indexOf(entry), 1);
+    }
+  }
+  const adopted = same || (last && last.comment.id === newest ? last : null);
+  return { adopted, resend: adopted ? null : resend };
 }
 
 // cmdReply posts the text of the body file as a reply on a thread of the
 // state, after the guards of post and, with --pushback, the pushback limit. An
 // entry in `replies` is written before the post and gets the comment id after
-// it, so that a retry of a reply that may have reached GitHub adopts it.
+// it. Before a send, each pending entry of the thread is resolved against
+// GitHub, so that a reply which reached GitHub is adopted, and is not followed
+// by a second answer to the same state of the thread.
 function cmdReply(flags) {
   need(flags, 'dir', 'thread', 'body-file');
   const id = intFlag(flags, 'thread', 0);
@@ -582,20 +637,21 @@ function cmdReply(flags) {
   guardWrite(state, flags);
   const pushbacks = Number(thread.pushbacks) || 0;
   if (flags.pushback && pushbacks >= MAX_PUSHBACKS) throw new Outcome(7, `refused: pushback limit on thread ${id}`);
-  const sha = createHash('sha256').update(body, 'utf8').digest('hex');
-  let index = state.replies.findIndex((r) => r && r.thread === id && r.sha256 === sha
-    && (r.id === null || r.id === undefined));
-  let posted = null;
-  if (index >= 0) {
-    posted = findReplied(state, state.replies[index], body);
+  const sha = sha256(body);
+  const { adopted, resend } = resolvePending(dir, state, id, body, sha);
+  let entry;
+  let posted;
+  if (adopted) {
+    ({ entry, comment: posted } = adopted);
   } else {
-    state.replies.push({ thread: id, sha256: sha, pending_at: now(), id: null });
-    index = state.replies.length - 1;
-  }
-  if (posted === null) {
+    entry = resend;
+    if (!entry) {
+      entry = { thread: id, sha256: sha, pending_at: now(), id: null };
+      state.replies.push(entry);
+    }
     // gh sends the JSON file as is, so no shell and no gh field rule (such as
     // a leading @) can change the text.
-    const input = path.join(dir, `reply-${index + 1}.json`);
+    const input = replyInput(dir, id, sha);
     writeJSONAtomic(input, { body });
     saveState(dir, state);
     const { owner, repo, number } = state.pr;
@@ -608,7 +664,7 @@ function cmdReply(flags) {
     throw new RelayError(3, `pr: GitHub gave no valid comment id: ${JSON.stringify(posted)}`);
   }
   // One write records the id, and the pushback with it.
-  state.replies[index].id = posted.id;
+  entry.id = posted.id;
   if (flags.pushback) {
     thread.pushbacks = pushbacks + 1;
     thread.status = 'pushed-back';
