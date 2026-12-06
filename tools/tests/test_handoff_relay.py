@@ -63,6 +63,19 @@ class HandoffRelay(unittest.TestCase):
         cfg.update(fields)
         (self.project / ".claude" / "handoff-relay.json").write_text(json.dumps(cfg), encoding="utf-8")
 
+    def session_config_file(self, session="s1"):
+        return self.state / f"monet-relay-{session}.config.json"
+
+    def session_config(self, session="s1", **fields):
+        """The per-session config in the state dir, with a window of 1000 tokens.
+
+        A field given as None is left out.
+        """
+        cfg = {"window_tokens": 1000, "procedure": str(self.tmp / "pr" / "relay.md")}
+        cfg.update(fields)
+        cfg = {k: v for k, v in cfg.items() if v is not None}
+        self.session_config_file(session).write_text(json.dumps(cfg), encoding="utf-8")
+
     def transcript_at(self, tokens):
         self.transcript.write_text("\n".join([assistant(tokens, "toolu_own"), tool_result("toolu_own")]) + "\n",
                                    encoding="utf-8")
@@ -139,8 +152,76 @@ class HandoffRelay(unittest.TestCase):
                                         "(relay threshold 80%)."), text)
         procedure = self.project / ".planning" / "relay.md"
         self.assertIn(f"follow {procedure} step by step.", text)
+        self.assertIn("The user chose an automatic handoff for this project.", text)
         self.assertIn("Finish the step in progress", text)
         self.assertTrue(self.read_state()["fired"])
+
+    def test_session_config_fires_without_a_project_config(self):
+        (self.project / ".claude").rmdir()
+        self.session_config()
+        self.transcript_at(800)
+        text = self.notice(self.run_hook())
+        self.assertIn(f"follow {self.tmp / 'pr' / 'relay.md'} step by step.", text)
+        self.assertIn("The user chose an automatic handoff for this session.", text)
+        self.assertNotIn("for this project", text)
+        self.assertTrue(self.read_state()["fired"])
+
+    def test_session_config_wins_over_the_project_config(self):
+        self.config()
+        self.session_config()
+        self.transcript_at(800)
+        text = self.notice(self.run_hook())
+        self.assertIn(f"follow {self.tmp / 'pr' / 'relay.md'} step by step.", text)
+        self.assertIn("The user chose an automatic handoff for this session.", text)
+        self.assertNotIn(".planning/relay.md", text)
+
+    def test_session_config_threshold_is_read(self):
+        self.transcript_at(600)
+        self.session_config(session="s2")  # the control: the default threshold of 80 does not fire at 60
+        self.assertEqual(self.run_hook(session="s2"), "")
+        self.session_config(threshold_pct=50)
+        text = self.notice(self.run_hook())
+        self.assertIn("at 60% of 1000 tokens (relay threshold 50%).", text)
+
+    def test_session_config_needs_no_project_dir(self):
+        self.session_config()
+        self.transcript_at(800)
+        text = self.notice(self.run_hook(cwd=None))
+        self.assertIn("The user chose an automatic handoff for this session.", text)
+
+    def test_session_config_of_another_session_is_ignored(self):
+        self.session_config(session="s2")
+        self.transcript_at(900)
+        self.assertEqual(self.run_hook(session="s1"), "")
+        self.assertFalse(self.state_file("s1").exists())
+
+    def test_bad_session_config_is_silent(self):
+        # The session config decides alone, so a broken one never falls back to the project procedure.
+        self.config()
+        self.transcript_at(900)
+        broken = {
+            "invalid json": lambda: self.session_config_file().write_text("{not json", encoding="utf-8"),
+            "no procedure": lambda: self.session_config(procedure=None),
+            "relative procedure": lambda: self.session_config(procedure="pr/relay.md"),
+        }
+        for name, write in broken.items():
+            with self.subTest(name):
+                self.state_file().unlink(missing_ok=True)  # a fired state would hide a fallback
+                write()
+                self.assertEqual(self.run_hook(), "")
+                self.assertFalse(self.state_file().exists())
+
+    def test_session_config_symlink_is_refused(self):
+        # Only the user's own regular file counts, so a link to a valid config never arms the relay
+        # and never falls back to the project procedure.
+        self.config()
+        self.transcript_at(900)
+        target = self.tmp / "elsewhere.json"
+        target.write_text(json.dumps({"window_tokens": 1000, "procedure": str(self.tmp / "pr" / "relay.md")}),
+                          encoding="utf-8")
+        self.session_config_file().symlink_to(target)
+        self.assertEqual(self.run_hook(), "")
+        self.assertFalse(self.state_file().exists())
 
     def test_reminds_every_fifteenth_call(self):
         self.config()
@@ -308,6 +389,16 @@ class HandoffRelay(unittest.TestCase):
             f"The relay cannot fire with this window. Suggested window_tokens: 334000, in {path}."))
         state = self.read_state()
         self.assertEqual((state["fired"], state["tokens"], state["warnedBoundary"]), (False, 50_000, "boundary-1"))
+
+    def test_compaction_warning_names_the_session_config(self):
+        self.session_config(window_tokens=1_000_000)
+        self.compacted(compact_boundary(367_200))
+        user, session = self.warning(self.run_hook())
+        path = self.session_config_file()
+        self.assertTrue(session.startswith("HANDOFF RELAY WARNING: "), session)
+        self.assertIn(f"The config is {path}.", session)
+        self.assertIn(f"Suggested window_tokens: 334000, in {path}.", user)
+        self.assertEqual(self.read_state()["warnedBoundary"], "boundary-1")
 
     def test_warns_once_for_one_boundary(self):
         # Each later state write keeps the warned boundary, also the writes at the threshold.
