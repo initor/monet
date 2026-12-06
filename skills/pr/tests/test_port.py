@@ -143,12 +143,18 @@ class PrPort(unittest.TestCase):
         self.assertIn('A blocker or a suggestion that is dropped as a repeat, or that stays unverified, '
                       'still gives `COMMENT`, never `APPROVE`.', step)
         self.assertIn('A nit that is dropped as a repeat does not change the event.', step)
-        self.assertIn('When the drops of Steps 7 and 8 leave no comment to post, post one `COMMENT` review '
-                      'with an empty `comments` list.',
+        self.assertIn('When a dropped repeat or an unverified blocker holds approval and no comment is left to post, '
+                      'post one `COMMENT` review with an empty `comments` list.',
                       step)
         self.assertIn('say that the open point already stands on the PR and name where', step)
         self.assertIn('say in one sentence that one point is still being checked and that approval waits for it',
                       step)
+
+    def test_refuted_findings_do_not_hold_approval(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('A finding that Step 7 refuted, and a nit dropped as a repeat, leave the result as it is '
+                      'without them: with nothing else, the result is "No finding", and the table decides.', step)
+        self.assertNotIn('When the drops of Steps 7 and 8', step)
 
     def test_over_the_cap_applies_the_bound(self):
         step = self.step('Step 8: Choose the event and build the payload')
