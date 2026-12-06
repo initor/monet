@@ -3,11 +3,13 @@
 Every test puts the fake gh (fakegh.py) first on PATH and works in temp dirs, so no test reaches the
 real gh or a real PR. The suite skips when node is not on PATH.
 """
+import datetime
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -738,6 +740,421 @@ class PostCommand(unittest.TestCase):
         proc = self.run_pr('ready', '--dir', str(self.dir), '--delta-blockers', '0')
         self.assertEqual(proc.stdout, 'ready\n')
         self.run_pr('ready', '--dir', str(self.dir), '--delta-blockers', 'x', code=2)
+
+
+def at(seconds):
+    """The ISO time `seconds` after NOW."""
+    base = datetime.datetime(2026, 12, 5, 10, 0, 0, tzinfo=datetime.timezone.utc)
+    return (base + datetime.timedelta(seconds=seconds)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+# The review threads of the PR: (isResolved, [(comment databaseId, author login), ...]). Threads 101 and
+# 102 are in the state; thread 300 is another reviewer's.
+MINE = [(False, [(101, 'reviewer')]), (False, [(102, 'reviewer')])]
+FOREIGN = (False, [(300, 'other'), (301, 'builder')])
+
+
+def gql(state='OPEN', draft=False, head=HEAD, requested=(), reviews=(), threads=None, cursor=None):
+    """One graphql answer for the PR. `cursor` set means another page of threads follows."""
+    threads = MINE + [FOREIGN] if threads is None else threads
+    return json.dumps({'data': {'repository': {'pullRequest': {
+        'state': state, 'isDraft': draft, 'headRefOid': head,
+        'reviewRequests': {'nodes': [{'requestedReviewer': {'login': login}} for login in requested]},
+        'reviews': {'nodes': [{'databaseId': rid, 'state': s} for rid, s in reviews]},
+        'reviewThreads': {
+            'pageInfo': {'hasNextPage': cursor is not None, 'endCursor': cursor},
+            'nodes': [{'isResolved': resolved,
+                       'comments': {'nodes': [{'databaseId': cid, 'author': {'login': login}}
+                                              for cid, login in comments]}}
+                      for resolved, comments in threads]},
+    }}}})
+
+
+@unittest.skipUnless(NODE, 'node is not on PATH')
+class WatchCommand(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / 'state'
+        self.dir.mkdir()
+        self.state_file = self.dir / 'state.json'
+        self.watch_file = self.dir / 'watch.json'
+        self.log_file = self.dir / 'events.log'
+        self.write_state(self.base_state())
+        self.answer()
+
+    def base_state(self):
+        return {
+            'version': 1,
+            'pr': {'owner': 'o', 'repo': 'r', 'number': 12, 'url': URL, 'author': 'builder'},
+            'me': 'reviewer',
+            'mode': {'confirm': False, 'html': False},
+            'config': {'domain': '', 'agents': 3, 'model': 'opus'},
+            'skill_dir': '/skills/pr',
+            'driver': {'session': 'sess-1', 'name': '', 'at': NOW},
+            'origin_session': 'sess-1',
+            'status': 'watching',
+            'reason': '',
+            'sampled': False,
+            'reviewed_head': HEAD,
+            'last_event_at': NOW,
+            'rounds': [{'n': 1, 'head': HEAD, 'started_at': NOW, 'delta_blockers': 0, 'delta_sampled': False,
+                        'review_id': 900, 'event': 'COMMENT', 'posted_at': NOW}],
+            'threads': [thread(101, 'blocker', 'open'), thread(102, 'nit', 'open')],
+            'replies': [], 'decisions': [],
+        }
+
+    def answer(self, *routes, **pr):
+        """Install the fake gh. With no routes, every graphql call gets gql(**pr)."""
+        self.gh_env = fakegh.install(self.tmp, list(routes) or [{'match': 'api graphql', 'stdout': gql(**pr)}])
+
+    def env(self, poll=None):
+        drop = ('CLAUDE_CODE_SESSION_ID', 'MONET_PR_NOW', 'MONET_PR_POLL_SECONDS')
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env.update(self.gh_env)
+        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1'})
+        if poll is not None:
+            env['MONET_PR_POLL_SECONDS'] = poll
+        return env
+
+    def watch(self, seconds=0, *extra, code=0, once=True, poll=None):
+        env = self.env(poll)
+        env['MONET_PR_NOW'] = at(seconds)
+        args = [NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), *(['--once'] if once else []), *extra]
+        proc = subprocess.run(args, capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def state(self):
+        return json.loads(self.state_file.read_text(encoding='utf-8'))
+
+    def write_state(self, state):
+        self.state_file.write_text(json.dumps(state), encoding='utf-8')
+
+    def edit_state(self, **fields):
+        state = self.state()
+        state.update(fields)
+        self.write_state(state)
+
+    def graphql_calls(self):
+        return [c for c in fakegh.calls(self.tmp) if c[:2] == ['api', 'graphql']]
+
+    def baseline(self):
+        """The first poll, on the default PR."""
+        self.assertEqual(self.watch(0), 'PENDING\n')
+
+    def test_first_poll_sets_the_baseline_and_prints_pending(self):
+        before = self.state()
+        self.assertEqual(self.watch(0), 'PENDING\n')
+        watch = json.loads(self.watch_file.read_text(encoding='utf-8'))
+        self.assertEqual((watch['pending'], watch['last_change_at']), ([], None))
+        self.assertIsInstance(watch['baseline'], dict)
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.log_file.exists())
+        self.assertEqual(self.watch_file.stat().st_mode & 0o077, 0)
+        (call,) = fakegh.calls(self.tmp)
+        self.assertEqual(call[:2], ['api', 'graphql'])
+        for pair in (['-f', 'owner=o'], ['-f', 'repo=r'], ['-F', 'number=12'], ['-f', 'me=reviewer']):
+            self.assertIn(' '.join(pair), ' '.join(call))
+        self.assertNotIn('after=', ' '.join(call))
+        # A second quiet poll changes nothing.
+        text = self.watch_file.read_bytes()
+        self.assertEqual(self.watch(60), 'PENDING\n')
+        self.assertEqual(self.watch_file.read_bytes(), text)
+
+    def test_first_poll_catches_up_from_the_state(self):
+        # The head moved and the author replied between the post and the first poll.
+        self.edit_state(reviewed_head='old1')
+        self.answer(threads=[(False, [(101, 'reviewer'), (110, 'builder')]), (False, [(102, 'reviewer')])])
+        self.assertEqual(self.watch(0), 'PENDING\n')
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'],
+                         [f'HEAD old1 {HEAD}', 'REPLY 101 110 builder'])
+        self.assertEqual(self.watch(600), f'HEAD old1 {HEAD}\nREPLY 101 110 builder\n')
+
+    def test_head_change_settles_after_the_quiet_time(self):
+        self.baseline()
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(1000), 'PENDING\n')
+        self.assertEqual(self.state()['last_event_at'], at(1000))
+        self.assertEqual(self.watch(1599), 'PENDING\n')
+        self.assertEqual(self.watch(1600), f'HEAD {HEAD} beef99\n')
+        watch = json.loads(self.watch_file.read_text(encoding='utf-8'))
+        self.assertEqual(watch['pending'], [])
+        # The lines were printed once: the next poll is quiet again.
+        self.assertEqual(self.watch(1700), 'PENDING\n')
+
+    def test_quiet_flag_sets_the_wait(self):
+        self.baseline()
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(100, '--quiet', '30'), 'PENDING\n')
+        self.assertEqual(self.watch(129, '--quiet', '30'), 'PENDING\n')
+        self.assertEqual(self.watch(130, '--quiet', '30'), f'HEAD {HEAD} beef99\n')
+
+    def test_a_burst_is_one_exit(self):
+        self.baseline()
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(1000), 'PENDING\n')
+        self.answer(head='beef99', draft=True)
+        self.assertEqual(self.watch(1300), 'PENDING\n')
+        self.assertEqual(self.watch(1600), 'PENDING\n')
+        self.assertEqual(self.watch(1899), 'PENDING\n')
+        self.assertEqual(self.watch(1900), f'HEAD {HEAD} beef99\nDRAFT true\n')
+
+    def test_review_request_skips_the_wait(self):
+        self.baseline()
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(1000), 'PENDING\n')
+        self.answer(head='beef99', requested=('reviewer',))
+        self.assertEqual(self.watch(1010), f'HEAD {HEAD} beef99\nREVIEW_REQUESTED\n')
+        # A request for another user is no event, and the same request is not reported twice.
+        self.answer(head='beef99', requested=('reviewer', 'someone'))
+        self.assertEqual(self.watch(1020), 'PENDING\n')
+
+    def test_merged_and_closed_exit_at_once(self):
+        for pr_state in ('MERGED', 'CLOSED'):
+            with self.subTest(state=pr_state):
+                self.watch_file.unlink(missing_ok=True)
+                self.answer()
+                self.baseline()
+                self.answer(state=pr_state)
+                self.assertEqual(self.watch(5), f'{pr_state}\n')
+        # A PR that was merged before the first poll is reported too.
+        self.watch_file.unlink()
+        self.answer(state='MERGED')
+        self.assertEqual(self.watch(0), 'MERGED\n')
+
+    def test_reply_by_the_author_is_an_event(self):
+        self.baseline()
+        self.answer(threads=[(False, [(101, 'reviewer'), (110, 'builder')]), (False, [(102, 'reviewer')])])
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.watch(610), 'REPLY 101 110 builder\n')
+        # A reply that the session already saw is no event.
+        self.watch_file.unlink()
+        state = self.state()
+        state['threads'][0]['last_reply_seen'] = 110
+        self.write_state(state)
+        self.assertEqual(self.watch(700), 'PENDING\n')
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'], [])
+
+    def test_reply_by_me_is_not_an_event(self):
+        # Review Focus 4: the owner answers on the thread by hand in the GitHub UI.
+        self.baseline()
+        before = self.state()
+        self.answer(threads=[(False, [(101, 'reviewer'), (111, 'reviewer')]), (False, [(102, 'reviewer')])])
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.watch(700), 'PENDING\n')
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'], [])
+        self.assertEqual(self.state(), before)
+
+    def test_reply_on_a_foreign_thread_is_ignored(self):
+        self.baseline()
+        self.answer(threads=MINE + [(False, [(300, 'other'), (301, 'builder'), (302, 'builder')])])
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.watch(700), 'PENDING\n')
+        self.answer(threads=MINE + [(True, [(300, 'other'), (301, 'builder'), (302, 'builder')])])
+        self.assertEqual(self.watch(710), 'PENDING\n')
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'], [])
+
+    def test_resolved_and_reopened(self):
+        self.baseline()
+        self.answer(threads=[(True, [(101, 'reviewer')]), (False, [(102, 'reviewer')])])
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.watch(610), 'RESOLVED 101\n')
+        self.answer(threads=[(False, [(101, 'reviewer')]), (False, [(102, 'reviewer')])])
+        self.assertEqual(self.watch(620), 'PENDING\n')
+        self.assertEqual(self.watch(1220), 'REOPENED 101\n')
+
+    def test_dismissed_approval(self):
+        self.edit_state(rounds=self.state()['rounds'] + [{
+            'n': 2, 'head': HEAD, 'started_at': at(5), 'delta_blockers': 0, 'delta_sampled': False,
+            'review_id': 901, 'event': 'APPROVE', 'posted_at': at(5)}])
+        self.answer(reviews=[(900, 'COMMENTED'), (901, 'APPROVED')])
+        self.baseline()
+        self.answer(reviews=[(900, 'COMMENTED'), (901, 'DISMISSED')])
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.watch(610), 'DISMISSED 901\n')
+        self.assertEqual(self.watch(1300), 'PENDING\n')
+
+    def test_dismissed_before_the_first_poll(self):
+        # The approval of a round was dismissed before the watch saw it as approved.
+        self.edit_state(rounds=self.state()['rounds'] + [{
+            'n': 2, 'head': HEAD, 'started_at': at(5), 'delta_blockers': 0, 'delta_sampled': False,
+            'review_id': 901, 'event': 'APPROVE', 'posted_at': at(5)}])
+        self.answer(reviews=[(900, 'DISMISSED'), (901, 'DISMISSED')])
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'], ['DISMISSED 901'])
+
+    def test_draft_toggle(self):
+        self.baseline()
+        self.answer(draft=True)
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.watch(610), 'DRAFT true\n')
+        self.answer(draft=False)
+        self.assertEqual(self.watch(620), 'PENDING\n')
+        self.assertEqual(self.watch(1220), 'DRAFT false\n')
+
+    def test_failed_fetch_changes_nothing(self):
+        # Review Focus 5: gh fails in the middle of a watch.
+        self.baseline()
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        failures = [
+            {'match': 'api graphql', 'stdout': '', 'code': 1},
+            {'match': 'api graphql', 'stdout': ''},
+            {'match': 'api graphql', 'stdout': json.dumps({'errors': [{'message': 'API rate limit exceeded'}],
+                                                           'data': json.loads(gql(head='cafe77'))['data']})},
+            {'match': 'api graphql', 'stdout': json.dumps({'data': {'repository': {'pullRequest': None}}})},
+            {'match': 'api graphql', 'stdout': gql(head='')},
+            {'match': 'api graphql', 'stdout': '{not json'},
+        ]
+        for route in failures:
+            with self.subTest(route=route):
+                watch = self.watch_file.read_bytes()
+                state = self.state_file.read_bytes()
+                self.answer(route)
+                # Past the quiet time, but a failed poll settles nothing.
+                self.assertEqual(self.watch(700), 'PENDING\n')
+                self.assertEqual(self.watch_file.read_bytes(), watch)
+                self.assertEqual(self.state_file.read_bytes(), state)
+                self.assertFalse(self.log_file.exists())
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(700), f'HEAD {HEAD} beef99\n')
+
+    def test_pages_past_one_hundred_threads(self):
+        # Review Focus 1: 100 foreign threads on page one, and thread 101 of the state on page two.
+        many = [(False, [(1000 + i, 'other')]) for i in range(100)]
+        later = [(False, [(101, 'reviewer'), (120, 'builder')]), (False, [(102, 'reviewer')])]
+        self.answer({'match': 'after=CUR1', 'stdout': gql(threads=MINE)},
+                    {'match': 'api graphql', 'stdout': gql(threads=many, cursor='CUR1')})
+        self.baseline()
+        self.assertEqual(len(self.graphql_calls()), 2)
+        self.answer({'match': 'after=CUR1', 'stdout': gql(threads=later)},
+                    {'match': 'api graphql', 'stdout': gql(threads=many, cursor='CUR1')})
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        calls = self.graphql_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn('after=', ' '.join(calls[0]))
+        self.assertIn('-f after=CUR1', ' '.join(calls[1]))
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'],
+                         ['REPLY 101 120 builder'])
+
+    def test_failed_second_page_changes_nothing(self):
+        many = [(False, [(1000 + i, 'other')]) for i in range(100)]
+        self.answer({'match': 'after=CUR1', 'stdout': gql(threads=MINE)},
+                    {'match': 'api graphql', 'stdout': gql(threads=many, cursor='CUR1')})
+        self.baseline()
+        watch = self.watch_file.read_bytes()
+        self.answer({'match': 'after=CUR1', 'stdout': '', 'code': 1},
+                    {'match': 'api graphql', 'stdout': gql(head='beef99', threads=many, cursor='CUR1')})
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertEqual(self.watch_file.read_bytes(), watch)
+
+    def test_deadline_after_seven_days(self):
+        week = 7 * 24 * 3600
+        self.baseline()
+        self.assertEqual(self.watch(week - 1), 'PENDING\n')
+        self.assertEqual(self.watch(week), 'DEADLINE\n')
+        # An event resets the deadline, and pending lines hold it off.
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(week + 10), 'PENDING\n')
+        self.assertEqual(self.state()['last_event_at'], at(week + 10))
+        self.assertEqual(self.watch(2 * week), f'HEAD {HEAD} beef99\n')
+        self.assertEqual(self.watch(2 * week + 10), 'DEADLINE\n')
+
+    def test_pending_survives_a_restart(self):
+        self.baseline()
+        self.answer(head='beef99')
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        watch = json.loads(self.watch_file.read_text(encoding='utf-8'))
+        self.assertEqual((watch['pending'], watch['last_change_at']), ([f'HEAD {HEAD} beef99'], at(10)))
+        # A new process, with no change since, prints the line once the quiet time passed.
+        self.assertEqual(self.watch(300), 'PENDING\n')
+        self.assertEqual(self.watch(610), f'HEAD {HEAD} beef99\n')
+
+    def test_broken_watch_file_is_no_file(self):
+        for text in ('[]', '5', '"x"', 'null', '{not json', '{"baseline": 3, "pending": "x"}'):
+            with self.subTest(text=text):
+                self.watch_file.write_text(text, encoding='utf-8')
+                self.assertEqual(self.watch(0), 'PENDING\n')
+                watch = json.loads(self.watch_file.read_text(encoding='utf-8'))
+                self.assertEqual((watch['pending'], watch['last_change_at']), ([], None))
+                self.assertIsInstance(watch['baseline'], dict)
+
+    def test_events_log_gets_each_line(self):
+        self.baseline()
+        self.answer(head='beef99', threads=[(True, [(101, 'reviewer'), (110, 'builder')]),
+                                            (False, [(102, 'reviewer')])])
+        self.assertEqual(self.watch(10), 'PENDING\n')
+        self.assertFalse(self.log_file.exists())
+        self.assertEqual(self.watch(610), f'HEAD {HEAD} beef99\nRESOLVED 101\nREPLY 101 110 builder\n')
+        self.answer(head='beef99', state='MERGED',
+                    threads=[(True, [(101, 'reviewer'), (110, 'builder')]), (False, [(102, 'reviewer')])])
+        self.assertEqual(self.watch(620), 'MERGED\n')
+        self.assertEqual(self.log_file.read_text(encoding='utf-8'), ''.join([
+            f'{at(610)} HEAD {HEAD} beef99\n',
+            f'{at(610)} RESOLVED 101\n',
+            f'{at(610)} REPLY 101 110 builder\n',
+            f'{at(620)} MERGED\n',
+        ]))
+        self.assertEqual(self.log_file.stat().st_mode & 0o077, 0)
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_max_seconds_prints_expired(self):
+        self.baseline()
+        self.answer(head='beef99')
+        start = time.monotonic()
+        self.assertEqual(self.watch(10, '--max-seconds', '0.2', once=False, poll='0.05'), 'EXPIRED\n')
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertGreaterEqual(len(self.graphql_calls()), 1)
+        # The pending line stays for the next run.
+        self.assertEqual(json.loads(self.watch_file.read_text(encoding='utf-8'))['pending'],
+                         [f'HEAD {HEAD} beef99'])
+        # Without --once, a settled event is printed the same way.
+        self.assertEqual(self.watch(700, '--max-seconds', '5', once=False, poll='0.05'), f'HEAD {HEAD} beef99\n')
+
+    def test_poll_interval_follows_the_last_event(self):
+        # The run ends with EXPIRED, at once, when the next sleep would pass --max-seconds. So a run
+        # that is still alive after a moment is asleep with a sleep shorter than --max-seconds.
+        def alive(seconds, max_seconds):
+            env = self.env()
+            env['MONET_PR_NOW'] = at(seconds)
+            proc = subprocess.Popen([NODE, str(SCRIPT), 'watch', '--dir', str(self.dir), '--max-seconds',
+                                     max_seconds], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            try:
+                out, err = proc.communicate(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return True
+            self.assertEqual((proc.returncode, out, err), (0, b'EXPIRED\n', b''))
+            return False
+
+        self.baseline()
+        day = 24 * 3600
+        # Under 24 hours after the last event, the sleep is 120 s.
+        self.assertFalse(alive(day - 1, '119'))
+        self.assertTrue(alive(day - 1, '121'))
+        # After that, it is 600 s.
+        self.assertFalse(alive(day, '599'))
+        self.assertTrue(alive(day, '601'))
+
+    def test_watch_refuses_bad_input(self):
+        self.baseline()
+        before = self.watch_file.read_bytes()
+        for args in (['--quiet', 'x'], ['--quiet', '-1'], ['--max-seconds', 'soon'], ['--bogus']):
+            with self.subTest(args=args):
+                self.watch(10, *args, code=2)
+        self.watch(10, once=False, poll='fast', code=2)
+        self.watch(10, once=False, poll='0', code=2)
+        self.assertEqual(self.watch_file.read_bytes(), before)
+        self.state_file.unlink()
+        self.watch(10, code=2)
+        for text in ('[]', '{not json', '{"version": 2}'):
+            with self.subTest(text=text):
+                self.state_file.write_text(text, encoding='utf-8')
+                self.watch(10, code=3)
+        self.assertEqual(self.watch_file.read_bytes(), before)
 
 
 if __name__ == '__main__':

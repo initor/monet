@@ -11,12 +11,19 @@
 //   node pr.mjs decide --dir <d> --text-file <file> [--thread <id>]
 //   node pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]
 //   node pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]
+//   node pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]
 //
 // The state is <d>/state.json (version 1). Each write is a rename of a temp file
 // in the same dir. init reads the login of this account and the author of the
 // PR with gh, and makes this session the driver. MONET_PR_NOW (an ISO time)
 // replaces the system clock, and CLAUDE_CODE_SESSION_ID names this session.
 // post is the only verb that writes to GitHub.
+//
+// watch polls the PR, keeps its baseline and pending event lines in
+// <d>/watch.json, and appends each line it prints to <d>/events.log. It prints
+// only when it exits: the event lines once they settled, DEADLINE, EXPIRED,
+// or with --once PENDING. MONET_PR_POLL_SECONDS replaces the sleep between
+// polls, for tests only.
 //
 // Exit codes: 0 done. 2 usage error or a missing input (also: no session id).
 // 3 any other failure. 4 this session is not the driver. 5 gh acts as another
@@ -38,6 +45,7 @@ const USAGE = [
   '       pr.mjs decide --dir <d> --text-file <file> [--thread <id>]',
   '       pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]',
   '       pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]',
+  '       pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]',
 ].join('\n');
 const PR_URL = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
 const STATUSES = ['reviewing', 'watching', 'waiting-owner', 'approved', 'done'];
@@ -55,6 +63,7 @@ const FLAGS = {
   decide: { values: ['dir', 'text-file', 'thread'], switches: [] },
   ready: { values: ['dir', 'delta-blockers'], switches: ['delta-sampled'] },
   post: { values: ['dir', 'payload', 'delta-blockers'], switches: ['delta-sampled', 'confirmed'] },
+  watch: { values: ['dir', 'quiet', 'max-seconds'], switches: ['once'] },
 };
 const VIEW_FIELDS = 'state,isDraft,headRefOid,author';
 const EVENTS = ['APPROVE', 'COMMENT'];
@@ -509,6 +518,198 @@ function cmdPost(flags) {
   return `posted ${url} ${posted.id} ${event} ${sent.review.comments.length}`;
 }
 
+// WATCH_MAX_SECONDS is the default of --max-seconds; 0 means no limit. A measurement of the harness limit may change it.
+const WATCH_MAX_SECONDS = 0;
+const QUIET_SECONDS = 600;
+const POLL_FIRST_DAY_SECONDS = 120;
+const POLL_LATER_SECONDS = 600;
+const DAY_MS = 24 * 3600 * 1000;
+const DEADLINE_MS = 7 * DAY_MS;
+// SETTLE_AT_ONCE are the events that end the wait for the quiet time.
+const SETTLE_AT_ONCE = ['REVIEW_REQUESTED', 'MERGED', 'CLOSED'];
+const WATCH_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $me: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      state isDraft headRefOid
+      reviewRequests(first: 100) { nodes { requestedReviewer { ... on User { login } } } }
+      reviews(first: 100, author: $me) { nodes { databaseId state } }
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved comments(first: 100) { nodes { databaseId author { login } } } }
+      }
+    }
+  }
+}`;
+
+// secondsFlag parses a number of seconds of 0 or more, with an optional fraction.
+function secondsFlag(text, name) {
+  if (!/^\d+(\.\d+)?$/.test(text)) throw usageError(`${name} must be a number of seconds`);
+  return Number(text);
+}
+
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// fetchPr reads the PR with one graphql call per page of review threads. It
+// returns null when a call fails, or when an answer holds errors or no head.
+function fetchPr(state) {
+  const { owner, repo, number } = state.pr;
+  const threads = [];
+  let pr = null;
+  let after = null;
+  do {
+    const args = ['api', 'graphql', '-f', `query=${WATCH_QUERY}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`,
+      '-F', `number=${number}`, '-f', `me=${state.me}`];
+    if (after !== null) args.push('-f', `after=${after}`);
+    const res = ghRun(args);
+    if (res.code !== 0) return null;
+    let body;
+    try { body = JSON.parse(res.stdout); } catch (e) { return null; }
+    const page = body && !body.errors && body.data && body.data.repository && body.data.repository.pullRequest;
+    if (!page || typeof page.headRefOid !== 'string' || !page.headRefOid) return null;
+    const conn = page.reviewThreads;
+    if (!conn || !Array.isArray(conn.nodes) || !conn.pageInfo) return null;
+    if (pr === null) pr = page;
+    threads.push(...conn.nodes);
+    after = conn.pageInfo.hasNextPage && typeof conn.pageInfo.endCursor === 'string' ? conn.pageInfo.endCursor : null;
+  } while (after !== null);
+  const nodes = (conn) => (conn && Array.isArray(conn.nodes) ? conn.nodes.filter(Boolean) : []);
+  return {
+    state: pr.state,
+    isDraft: pr.isDraft === true,
+    head: pr.headRefOid,
+    requested: nodes(pr.reviewRequests).some((r) => r.requestedReviewer && r.requestedReviewer.login === state.me),
+    reviews: nodes(pr.reviews),
+    threads: threads.filter(Boolean).map((t) => ({ resolved: t.isResolved === true, comments: nodes(t.comments) })),
+  };
+}
+
+// loadWatch reads <dir>/watch.json. Anything that is not a watch file counts
+// as no file: no baseline and nothing pending.
+function loadWatch(file) {
+  const fresh = { baseline: null, pending: [], last_change_at: null };
+  if (!fs.existsSync(file)) return fresh;
+  let w;
+  try { w = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fresh; }
+  const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!plain(w) || !plain(w.baseline) || !Array.isArray(w.pending) || !w.pending.every((l) => typeof l === 'string')) {
+    return fresh;
+  }
+  return { baseline: w.baseline, pending: w.pending, last_change_at: typeof w.last_change_at === 'string' ? w.last_change_at : null };
+}
+
+// diffPr returns the event lines from the baseline to the PR, and the new
+// baseline. With no baseline, the first poll compares against what the state
+// knows: the reviewed head, an open PR with no request, the approvals of its
+// rounds, and the last reply seen on each thread.
+function diffPr(state, base, pr) {
+  const b = base || {};
+  const lines = [];
+  const head = b.head !== undefined ? b.head : (state.reviewed_head || pr.head);
+  if (head !== pr.head) lines.push(`HEAD ${head} ${pr.head}`);
+  if (b.isDraft !== undefined && b.isDraft !== pr.isDraft) lines.push(`DRAFT ${pr.isDraft}`);
+  if (pr.requested && b.requested !== true) lines.push('REVIEW_REQUESTED');
+  const approved = new Set(state.rounds.filter((r) => r.event === 'APPROVE').map((r) => r.review_id));
+  const reviews = {};
+  for (const r of pr.reviews) {
+    const before = (b.reviews || {})[r.databaseId] ?? (approved.has(r.databaseId) ? 'APPROVED' : undefined);
+    if (before === 'APPROVED' && r.state === 'DISMISSED') lines.push(`DISMISSED ${r.databaseId}`);
+    reviews[r.databaseId] = r.state;
+  }
+  const byRoot = new Map();
+  for (const t of pr.threads) {
+    const root = t.comments[0];
+    if (root && Number.isSafeInteger(root.databaseId)) byRoot.set(root.databaseId, t);
+  }
+  const threads = {};
+  for (const mine of state.threads) {
+    const t = byRoot.get(mine.id);
+    if (!t) continue;
+    const before = (b.threads || {})[mine.id];
+    if (before && before.resolved !== t.resolved) lines.push(`${t.resolved ? 'RESOLVED' : 'REOPENED'} ${mine.id}`);
+    const seen = Math.max(Number(mine.last_reply_seen) || 0, before ? before.seen : 0);
+    let top = seen;
+    const ids = t.comments.filter((c) => Number.isSafeInteger(c.databaseId)).sort((x, y) => x.databaseId - y.databaseId);
+    for (const c of ids) {
+      const login = (c.author && c.author.login) || 'ghost';
+      if (c.databaseId > seen && login !== state.me) lines.push(`REPLY ${mine.id} ${c.databaseId} ${login}`);
+      top = Math.max(top, c.databaseId);
+    }
+    threads[mine.id] = { resolved: t.resolved, seen: top };
+  }
+  const prState = b.state !== undefined ? b.state : 'OPEN';
+  if (prState !== pr.state && (pr.state === 'MERGED' || pr.state === 'CLOSED')) lines.push(pr.state);
+  const baseline = { state: pr.state, isDraft: pr.isDraft, head: pr.head, requested: pr.requested, reviews, threads };
+  return { lines, baseline };
+}
+
+// pollOnce runs one poll at `at`, and records what changed. It returns the
+// output that ends the watch, or null to go on. A poll that did not count
+// changes nothing.
+function pollOnce(dir, at, quiet) {
+  const watchFile = path.join(dir, 'watch.json');
+  const state = loadState(dir);
+  const pr = fetchPr(state);
+  if (pr === null) return null;
+  const watch = loadWatch(watchFile);
+  const before = JSON.stringify(watch);
+  const { lines, baseline } = diffPr(state, watch.baseline, pr);
+  watch.baseline = baseline;
+  if (lines.length) {
+    watch.pending.push(...lines);
+    watch.last_change_at = at;
+    state.last_event_at = at;
+    saveState(dir, state);
+  }
+  const quietFor = watch.last_change_at === null ? Infinity : (Date.parse(at) - Date.parse(watch.last_change_at)) / 1000;
+  let out = null;
+  if (watch.pending.length && (quietFor >= quiet || watch.pending.some((l) => SETTLE_AT_ONCE.includes(l)))) {
+    out = watch.pending.join('\n');
+    fs.appendFileSync(path.join(dir, 'events.log'), watch.pending.map((l) => `${at} ${l}\n`).join(''), { mode: 0o600 });
+    watch.pending = [];
+    watch.last_change_at = null;
+  } else if (!watch.pending.length && Date.parse(at) - Date.parse(state.last_event_at) >= DEADLINE_MS) {
+    out = 'DEADLINE';
+  }
+  if (JSON.stringify(watch) !== before) writeJSONAtomic(watchFile, watch);
+  return out;
+}
+
+// pollSeconds is the sleep between polls: MONET_PR_POLL_SECONDS when set (for
+// tests), else by the age of the last event.
+function pollSeconds(dir, at) {
+  const fixed = process.env.MONET_PR_POLL_SECONDS;
+  if (fixed !== undefined) return Number(fixed);
+  const age = Date.parse(at) - Date.parse(loadState(dir).last_event_at);
+  return age < DAY_MS ? POLL_FIRST_DAY_SECONDS : POLL_LATER_SECONDS;
+}
+
+// cmdWatch polls the PR until its events settle, the deadline passes, or
+// --max-seconds would pass during the next sleep. It prints only then.
+function cmdWatch(flags) {
+  need(flags, 'dir');
+  const dir = path.resolve(flags.dir);
+  const quiet = flags.quiet === undefined ? QUIET_SECONDS : secondsFlag(flags.quiet, '--quiet');
+  const maxSeconds = flags['max-seconds'] === undefined ? WATCH_MAX_SECONDS : secondsFlag(flags['max-seconds'], '--max-seconds');
+  const fixed = process.env.MONET_PR_POLL_SECONDS;
+  if (fixed !== undefined && !(secondsFlag(fixed, 'MONET_PR_POLL_SECONDS') > 0)) {
+    throw usageError('MONET_PR_POLL_SECONDS must be more than 0');
+  }
+  now();
+  loadState(dir);
+  const start = Date.now();
+  for (;;) {
+    const at = now();
+    const out = pollOnce(dir, at, quiet);
+    if (out !== null) return out;
+    if (flags.once) return 'PENDING';
+    const wait = pollSeconds(dir, at);
+    if (maxSeconds > 0 && (Date.now() - start) / 1000 + wait >= maxSeconds) return 'EXPIRED';
+    sleep(wait * 1000);
+  }
+}
+
 const VERBS = {
   dir: cmdDir,
   init: cmdInit,
@@ -518,6 +719,7 @@ const VERBS = {
   decide: cmdDecide,
   ready: cmdReady,
   post: cmdPost,
+  watch: cmdWatch,
 };
 
 try {
