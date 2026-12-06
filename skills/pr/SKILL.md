@@ -1,9 +1,10 @@
 ---
 name: pr
-description: Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge. Drafts copy-paste-ready comments with GitHub permalinks. Posts nothing until the user says "post all", then posts every comment as one COMMENT review. For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run's wave PRs, use gang instead.
-argument-hint: "<pr-url> [--html] [--domain <expertise>] [--agents <N>] [--model <model>]"
+description: 'Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge. Posts the review with no confirmation: approves when nothing is open, else posts one COMMENT review. With --confirm, it posts only after the user says "post all". For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run''s wave PRs, use gang instead.'
+argument-hint: "<pr-url> [--html] [--confirm] [--domain <expertise>] [--agents <N>] [--model <model>]"
 allowed-tools:
   - Read
+  - Write
   - Bash
   - Glob
   - Grep
@@ -14,7 +15,7 @@ allowed-tools:
 
 ## Overview
 
-Review a published PR by fanning out domain-expert sub-agents over its diff, then hand back drafted comments. Nothing is posted to GitHub until the user says "post all". Step 9 then posts every comment as one `COMMENT` review, after re-checking the PR head and thread, and never approves or requests changes.
+Review a published PR by fanning out domain-expert sub-agents over its diff, check each blocker with a second agent, and post the review with no confirmation. Step 10 posts through `<pr> post`: an `APPROVE` when the review finds nothing or only nits, and one `COMMENT` review otherwise. With `--confirm`, Step 10 waits for the user to say "post all". The script keeps the state of the review on disk, and it refuses an approval that is not allowed.
 
 ## Voice
 
@@ -34,7 +35,7 @@ Before drafting in Step 6, load `monet:voice` with the Skill tool, with `--no-st
 
 ## Common mistakes
 
-- Posting anything before the user says "post all", posting comments one by one instead of as one review, or approving or requesting changes. Hard constraint: never.
+- Posting comments one by one instead of as one review, or posting any way other than `<pr> post`.
 - Commenting on test files (unless the test logic itself is buggy) or generated code (protobuf, mocks) unless its generation config is wrong.
 - Nitpicking formatting when the project has a formatter (gofmt, prettier).
 - Inventing issues not backed by evidence in the diff.
@@ -48,39 +49,40 @@ Before drafting in Step 6, load `monet:voice` with the Skill tool, with `--no-st
 
 PR URL: $ARGUMENTS
 
+`<pr>` is `node "${CLAUDE_SKILL_DIR}/scripts/pr.mjs"`.
+
+`<dir>` is the output of `<pr> dir --url <pr-url> --data-dir ${user_config.data_dir}`. If the data dir above is empty or starts with `${user_config`, it isn't configured, so use `~/.config/monet`.
+
 Parse `$ARGUMENTS` for:
 
 - A full GitHub PR URL: the positional argument, or the first URL-like argument. Step 1 validates it, and asks for one when `$ARGUMENTS` is empty or holds no valid URL.
-- `--html`: Step 7 also renders the review as an HTML page. Without it, the review stays in the chat.
+- `--html`: Step 9 also renders the review as an HTML page. Without it, the review stays in the chat.
+- `--confirm`: Step 10 posts only after the user says "post all". Without it, the review is posted with no confirmation.
 - `--domain <expertise>` (for example, `--domain "distributed systems"`): recorded as `domain`. Without it, Step 4 derives the domain from the diff.
 - `--agents <N>` (for example, `--agents 5`): recorded as `agent_count`. Default: 3.
 - `--model <model>`: recorded as `agent_model`. Accepted values: `opus`, `sonnet`, `haiku`. Default: `opus`.
 
 ## Preconditions
 
-Requires `gh` CLI authenticated (`gh auth status`). If not, tell the user to run `gh auth login` and stop. Being inside the target repo is NOT required: Step 3 checks out the PR.
+Requires the `gh` CLI authenticated (`gh auth status`) and `node` on the PATH. If `gh` is not authenticated, tell the user to run `gh auth login` and stop. If `node` is missing, say so and stop. Being inside the target repo is NOT required: Step 3 works in a temp clone.
 
 ## Step 1: Parse PR input
 
-Accept a full GitHub PR URL (e.g. `https://github.com/org/repo/pull/123`). Parse `owner`, `repo`, `number` with `github.com/([^/]+)/([^/]+)/pull/(\d+)`. Reject anything not matching the `github.com` host or this pattern. If input is not a valid PR URL, use AskUserQuestion: "Paste the full GitHub PR URL (e.g. https://github.com/org/repo/pull/123)". Construct the repo slug `owner/repo`.
+Accept a full GitHub PR URL (e.g. `https://github.com/org/repo/pull/123`). Parse `owner`, `repo`, `number` with `github.com/([^/]+)/([^/]+)/pull/(\d+)`. Reject anything not matching the `github.com` host or this pattern. If input is not a valid PR URL, use AskUserQuestion: "Paste the full GitHub PR URL (e.g. https://github.com/org/repo/pull/123)". Construct the repo slug `owner/repo`, and compute `<dir>` from the URL as the Arguments section says.
 
-## Step 2: Gather review configuration
+## Step 2: Set the review configuration
+
+No question is asked here.
 
 - **Domain expertise**: use `--domain` as `domain` if provided. Otherwise leave `domain` unset: Step 4 derives it from the diff.
 - **Agent count**: use `--agents` as `agent_count` if provided. Without `--agents`, use 3.
 - **Model**: use `--model` / `agent_model` if provided, else `opus`. Accepted: `opus`, `sonnet`, `haiku` (map directly to the Agent tool's `model`).
 
-Record `domain` (when given), `agent_count`, `agent_model`. Ask nothing here.
+Step 3 records these in the state. Then tell the user: Later rounds run with no one present, so allow these commands now, for example with /permissions: the `gh api` writes to this PR, `claude --bg`, `claude agents`, and `claude stop`. Do not wait for an answer.
 
-## Step 3: Checkout and gather PR metadata
+## Step 3: Clone the PR and open the state
 
-Check if already inside the correct repo:
-
-```bash
-CURRENT_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || echo "")
-```
-
-If `CURRENT_REPO` equals `owner/repo`, stay put. Otherwise clone into a temp dir keyed by owner+repo+number so concurrent reviews don't collide, reuse that clone when an earlier review of the same PR left it there (git won't clone into a non-empty directory), and stop on clone failure rather than silently continuing:
+Always work in the keyed temp clone, also when the current dir is the PR's repo: never run `gh pr checkout` in the user's working tree. The clone dir is keyed by owner, repo, and number, so concurrent reviews don't collide. Reuse that clone when an earlier review of the same PR left it there (git won't clone into a non-empty directory), and stop on clone failure rather than silently continuing:
 
 ```bash
 CLONE_DIR="${TMPDIR:-/tmp}/monet-pr-<owner>-<repo>-<number>"
@@ -88,7 +90,15 @@ CLONE_DIR="${TMPDIR:-/tmp}/monet-pr-<owner>-<repo>-<number>"
 cd "$CLONE_DIR"
 ```
 
-Checkout the PR (`gh pr checkout <number>`); if checkout fails, report the error and stop. Then gather metadata:
+Check out the PR in that clone (`gh pr checkout <number>`); if checkout fails, report the error and stop. Then open the state:
+
+```bash
+<pr> init --dir <dir> --url <pr-url> --skill-dir "${CLAUDE_SKILL_DIR}"
+```
+
+Add the flags of this run: `--confirm` and `--html` when they were given, `--domain "<domain>"` when `domain` is set, `--agents <agent_count>`, and `--model <agent_model>`. `init` makes this session the driver of the review, and it renames an earlier state dir of this PR aside. If it exits non-zero, report its message and stop.
+
+Then gather metadata:
 
 ```bash
 gh pr view <number> --json title,body,author,baseRefName,headRefName,url,headRefOid,files,additions,deletions,commits
@@ -96,18 +106,11 @@ gh pr view <number> --json title,body,author,baseRefName,headRefName,url,headRef
 
 Extract title, author, base/head branch, `headRefOid` (head SHA), changed files, additions/deletions, and commits. Construct the base blob URL `https://github.com/owner/repo/blob/<headRefOid>/`.
 
-Make the output directory now. Step 7 (with `--html`) and Step 9 both use it:
-
-```bash
-if [ -d .planning ]; then OUT=".planning/tmp/review/<number>"; else OUT="${TMPDIR:-/tmp}/monet-review-owner-repo-<number>"; fi
-mkdir -p "$OUT"
-```
-
 ## Step 4: Collect the diff and assign files to agents
 
-Collect with `gh pr diff <number>`. If very large (>2000 lines), sample strategically and read full context per file.
+Collect with `gh pr diff <number>`. If very large (>2000 lines), sample strategically and read full context per file, and record that the diff is sampled with `<pr> set --dir <dir> --sampled true`.
 
-If `domain` is not set, derive it now from the languages and paths of the diff, and say which one you chose.
+If `domain` is not set, derive it now from the languages and paths of the diff, and say which one you chose. Then record it with `<pr> set --dir <dir> --domain "<domain>"`.
 
 Split changed files into `agent_count` roughly equal groups. **Prioritization (applies to both sampling and assignment): non-test/non-generated files first, logic-heavy files over config/docs, balance groups by diff size rather than file count.** Each group receives its files, their full diff, the PR metadata, the `domain` context, and the review dimensions.
 
@@ -132,7 +135,7 @@ It returns findings as a JSON array (see Step 6 for the shape). Dispatch one add
 | Field | Purpose |
 |---|---|
 | `draft_comment` | The GitHub-ready markdown to paste (see format below). Self-contained. |
-| `location` | File path and line on the PR head, or on the base for a removed line (`start-end` for a span). Anchors the inline comment in Step 9. |
+| `location` | File path and line on the PR head, or on the base for a removed line (`start-end` for a span). Anchors the inline comment in Step 8. |
 | `category` | `[correctness]`, `[safety]`, or `[craftsmanship]` (used for grouping/stats). |
 | `severity` | `blocker`, `suggestion`, or `nit` (drives ordering). |
 | `suggested_code` | Optional fenced snippet of the recommended change. |
@@ -155,7 +158,7 @@ Use `#L<start>-L<end>` for multi-line spans. Tone (see Tone rules) applies to ev
 
 1. **One direct sentence, not a headline plus an essay.** No bold title line, no "finding + separate explanation" structure: the comment is the finding, stated once, plainly. **Target 1 sentence under 30 words; hard ceiling 40 words of prose across at most 2 sentences. Count the words.** The budget covers prose only: the suggestion block and reference lines are free. An over-budget draft is fixed by *deleting detail* (the permalink and the suggestion block carry the evidence and the mechanism), never by fusing clauses with "since/so/which" to sneak under the sentence cap. A 45-word sentence is long no matter how it's punctuated.
 2. **Suggest the change.** When the fix is a concrete edit to the changed lines, include a GitHub `​```suggestion` block with the exact replacement so the author applies it in one click. This works for code **and** for docs/markdown/config. If the fix is structural (not a clean line-for-line swap), give a one-line recommended snippet or state it in words instead. Never leave a suggestion block that won't apply cleanly, and never let two suggestions target overlapping lines (consolidate into one).
-3. **No footer, no location line, no category/severity restated in the comment.** The comment being posted is already anchored to its file and line by GitHub's own review-comment UI (you comment by clicking the line). Restating `file.go:42 · [category] · severity` inside the comment body is noise that doesn't belong in a PR conversation. Track file, line, category, and severity as the finding's structured fields (for grouping, ordering, and the visualizer). Never write them into `draft_comment` itself.
+3. **No footer, no location line, no category/severity restated in the comment.** The comment being posted is already anchored to its file and line by GitHub's own review-comment UI (you comment by clicking the line). Restating `file.go:42 · [category] · severity` inside the comment body is noise that doesn't belong in a PR conversation. Track file, line, category, and severity as the finding's structured fields (for grouping, ordering, and the report). Never write them into `draft_comment` itself.
 4. **A reference to code in this repo is a bare permalink, not a markdown link.** `https://github.com/owner/repo/blob/<sha>/path#L42` pasted on its own line auto-expands into a rendered code-snippet embed on GitHub. Wrapping it as `​[text](url)` suppresses that and leaves a plain clickable link instead. Never markdown-link a repo permalink; paste it raw, one per line, with no leading label. Reserve `[text](url)` markdown links for genuinely external references (official docs, RFCs, blog posts) that GitHub can't unfurl as code.
 5. **Say it the way you'd say it out loud, not the way a model writes it.** The Voice section at the top carries the mechanics, so don't restate them here. On top of those, specific to review comments: no "not because X, but because Y" antithesis chains, lowercase sentence starts (code review is chat register, not written-down prose), and a 2-sentence budget, so spending a second sentence to land the fix is fine. A comment that needs re-reading to parse is a comment that needs rewriting. Skim the batch for stacked-clause sentences before finalizing and cut them down: splitting alone keeps the words; the word budget in rule 1 still applies after the split.
 
@@ -163,7 +166,7 @@ Use `#L<start>-L<end>` for multi-line spans. Tone (see Tone rules) applies to ev
 
 **Bounding**: max 15 comments; if more, keep the highest-severity and note "N additional minor items omitted". Skip things that are clearly intentional style choices unless they violate team conventions.
 
-**Pre-render check: run before Step 7, fix violations in place.** Sweep every `draft_comment` against this list; a violation here is exactly what forces a re-render later, so catch it now:
+**Pre-post check: run before Step 8 builds the payload, fix violations in place.** Sweep every `draft_comment` against this list; a violation here is exactly what forces a rewrite after the post, so catch it now:
 
 - [ ] prose word count is inside the budget. Actually count it: target 1 sentence under 30 words, hard ceiling 40; over means cut detail, not merge clauses
 - [ ] lowercase throughout, except code identifiers and proper nouns
@@ -171,56 +174,96 @@ Use `#L<start>-L<end>` for multi-line spans. Tone (see Tone rules) applies to ev
 - [ ] repo code references are bare permalinks on their own line; external references (docs, RFCs, blogs) are `[text](url)` markdown links
 - [ ] no file/line, category, or severity text inside the body
 
-## Step 7: Visualize with monet:paint, only with --html
+## Step 7: Check each blocker
 
-Skip this step unless `--html` was given.
+This check takes the place of the owner's read in the default mode. Skip it when the findings hold no blocker.
 
-Invoke `monet:paint` via the Skill tool; it harvests the review data already in session context (comments, PR metadata, summary). When paint asks where to save, use `$OUT`, the directory Step 3 made. Do NOT invoke the playground skill.
+For each blocker, dispatch one agent that gets only that finding and the code, and that answers confirmed or refuted. Pass `model: agent_model` explicitly, dispatch the agents in parallel, and ask each one to start its answer with `confirmed` or `refuted`, then one sentence of evidence. It gets no other finding and no verdict on another blocker.
 
-**Comment panels are non-negotiable in the rendered page: raw, not rendered.** Instruct paint to render every finding with the **Copy panel** component from its `reference/base.md` (`.copy-panel`: markup, CSS, and copy-button JS are all defined there; use them as-is, don't improvise a panel). Per that component's contract: the header carries file/line permalink, category, and severity as UI chrome only (pills and a link, never pasted text), and the `<pre>` body holds the literal `draft_comment` verbatim as raw markdown: `​```suggestion` fences visible as text, repo permalinks as bare URLs, nothing parsed or prettified into title/prose/code-box elements. GitHub renders it after paste; this page must not. The copy button then yields the body byte for byte, so what the user sees is exactly what lands in the GitHub comment box.
+A confirmed blocker stays. A refuted blocker is dropped. A blocker with no verdict is tried once more. Then it is not posted: list it for the owner as unverified.
 
-Build the panels from the raw `draft_comment` strings gathered in Step 6, grouped by severity per Step 6's ordering.
+## Step 8: Choose the event and build the payload
 
-## Step 8: Present summary and wait for "post all"
+**Re-check the thread.** Read what was said since the review started: `gh api repos/owner/repo/pulls/<number>/comments --paginate` for inline comments, and `gh pr view <number> --repo owner/repo --json reviews,comments` for reviews and the conversation. If the thread changed what a draft should say, rewrite the draft. If a draft repeats a point already raised on the same lines, drop it in the default mode, and say so in the chat. Under `--confirm`, drop it from the payload too, but list it in Step 9 as a repeat, so that the user can ask for it back before "post all".
 
-Present in chat a short summary: PR `#<number>: <title>`, author, a verdict (Approve / Approve with Comments / Request Changes / Comment Only), the PR's strengths (always acknowledge good work), the top 1-3 concerns if any, and stats (`<N>` comments: blockers/suggestions/nits). Also show the `review_body`: one short sentence, written under the Voice rules, that Step 9 posts as the review's top-level text.
+**Choose the event.** At most 15 comments go in one review: Step 6 caps the set, and `<pr> post` does not check the count, so count the `comments` list before you write the payload, and if it holds more than 15, apply the Step 6 bound first. When the result is no finding or nits only, run `<pr> ready --dir <dir>`. It prints `ready`, or `hold:` with the reasons. Approval is not allowed when it prints `hold:`, which covers a sampled diff, a draft, and a PR whose author is the account that posts. The event counts every blocker and suggestion that the review found and that was not refuted, also one that is not posted. A blocker or a suggestion that is dropped as a repeat, or that stays unverified, still gives `COMMENT`, never `APPROVE`. A nit that is dropped as a repeat does not change the event. A finding that Step 7 refuted, and a nit dropped as a repeat, leave the result as it is without them: with nothing else, the result is "No finding", and the table decides.
+
+When a dropped repeat or an unverified blocker holds approval and no comment is left to post, post one `COMMENT` review with an empty `comments` list. The body is not the encouraging body. If a repeat holds approval, the body is one or two sentences under the Voice rules: say that the open point already stands on the PR and name where (the thread, or its file and line), so that the author knows what holds approval. If only an unverified blocker holds it, say in one sentence that one point is still being checked and that approval waits for it, and do not describe that finding.
+
+| Result | Post |
+|---|---|
+| No finding | `APPROVE`, with the encouraging body |
+| Nits only | `APPROVE` that carries the nits, with the encouraging body |
+| A blocker or a suggestion | One `COMMENT` review with every comment |
+| Any result, when approval is not allowed | One `COMMENT` review, never `APPROVE` |
+
+**Write the body.** The body is one or two sentences under the Voice rules. It names one specific thing that the diff does well, and it is never a bare "lgtm". For a sampled diff, the body also says that the PR is too large to read whole, and it suggests a split.
+
+**Build the payload.** Write it to `<dir>/payload.json` with `python3` and `json.dumps` (or `jq`), so that newlines and backticks in comment bodies survive. The file holds the review exactly as GitHub takes it, under `review`, and one `meta` entry for each comment, in the same order:
+
+- `commit_id` is the `headRefOid` from Step 3, and `event` is `APPROVE` or `COMMENT`.
+- `body` is the review body above.
+- Each comment has `path` and `line` from its `location`, `start_line` as well for a span, `side` (and `start_side` for a span) `RIGHT` for added or context lines and `LEFT` for removed ones, and `body` set to the `draft_comment` byte for byte. An approval with no comment has an empty `comments` list and an empty `meta` list.
+- Each `meta` entry has a `severity` of `blocker`, `suggestion`, or `nit` (the script refuses any other word), and the `category` of the finding without its brackets.
+
+```json
+{
+  "review": {
+    "commit_id": "<headRefOid>",
+    "event": "COMMENT",
+    "body": "<review body>",
+    "comments": [
+      { "path": "pkg/foo/bar.go", "line": 58, "side": "RIGHT", "body": "<draft_comment>" },
+      { "path": "pkg/foo/baz.go", "start_line": 42, "start_side": "RIGHT", "line": 47, "side": "RIGHT", "body": "<draft_comment>" }
+    ]
+  },
+  "meta": [
+    { "severity": "blocker", "category": "correctness" },
+    { "severity": "nit", "category": "craftsmanship" }
+  ]
+}
+```
+
+## Step 9: Report
+
+Present in chat a short summary: PR `#<number>: <title>`, author, the event from Step 8 (`APPROVE` or `COMMENT`), the PR's strengths (always acknowledge good work), the top 1-3 concerns if any, and stats (`<N>` comments: blockers/suggestions/nits). Also show the review body from Step 8, the blockers listed as unverified by Step 7, and any draft dropped as a repeat.
 
 List every `draft_comment` in the chat, grouped by severity, each with its file and line.
 
-Then state: "Review complete. No comments have been posted to the PR. Say 'post all' to post every comment above as one review, or tell me which to edit or drop first."
+With `--html`, invoke `monet:paint` via the Skill tool with the output dir `<dir>/report/`; it harvests the review data already in session context (comments, PR metadata, summary). Do NOT invoke the playground skill. The post in Step 10 does not wait for the page: post even when the page is slow or fails.
 
-Post only when the user's reply is an explicit "post all", and only through Step 9. Anything else ("looks good", approval of the summary) posts nothing. A request to post only some comments means dropping the rest from the set, re-presenting, and waiting for "post all". Hard constraint.
+**Comment panels are non-negotiable in the rendered page: raw, not rendered.** Instruct paint to render every finding with the **Copy panel** component from its `reference/base.md` (`.copy-panel`: markup, CSS, and copy-button JS are all defined there; use them as-is, don't improvise a panel). Per that component's contract: the header carries file/line permalink, category, and severity as UI chrome only (pills and a link, never pasted text), and the `<pre>` body holds the literal `draft_comment` verbatim as raw markdown: suggestion fences visible as text, repo permalinks as bare URLs, nothing parsed or prettified into title/prose/code-box elements. GitHub renders it after paste; this page must not. The copy button then yields the body byte for byte, so what the user sees is exactly what lands in the GitHub comment box.
 
-## Step 9: Post on "post all"
+Build the panels from the raw `draft_comment` strings gathered in Step 6, grouped by severity per Step 6's ordering.
 
-Run this step only after the user says "post all". Every comment from Step 6 goes into one review with `event: COMMENT`, so the author gets one notification and nothing lands half-posted. Never `APPROVE` or `REQUEST_CHANGES`, even when the verdict was Request Changes, and never post through `gh pr comment` or `gh pr review`.
+With `--confirm`, end with: "Review complete. No comments have been posted to the PR. Say 'post all' to post every comment above as one review, or tell me which to edit or drop first."
 
-1. **Re-check the head.** Run `gh pr view <number> --repo owner/repo --json state,headRefOid`. If the PR is no longer `OPEN`, or `headRefOid` differs from the one recorded in Step 3, post nothing: say the PR moved, and offer to re-run the review against the new head (the anchors and permalinks point at the old commit).
-2. **Re-check the thread.** Read what was said since the review started: `gh api repos/owner/repo/pulls/<number>/comments --paginate` for inline comments, and `gh pr view <number> --repo owner/repo --json reviews,comments` for reviews and the conversation. If a draft repeats a point already raised on the same lines, or the thread changed what a draft should say, post nothing: list those drafts, edit or drop them as the user directs, and wait for a fresh "post all".
-3. **Post one review.** Build the payload with `python3` and `json.dumps` (or `jq`) so newlines and backticks in comment bodies survive, and write it to `$OUT/review.json`, in the directory Step 3 made. Set `commit_id` to the Step 3 `headRefOid` and `body` to the Step 8 `review_body`. Add one entry per comment: `path` and `line` from its `location`, `start_line` as well for a span, `side` (and `start_side` for a span) `RIGHT` for added or context lines and `LEFT` for removed ones, and `body` set to the `draft_comment` byte for byte.
+## Step 10: Post
 
-   ```json
-   {
-     "commit_id": "<headRefOid>",
-     "event": "COMMENT",
-     "body": "<review_body>",
-     "comments": [
-       { "path": "pkg/foo/bar.go", "line": 58, "side": "RIGHT", "body": "<draft_comment>" },
-       { "path": "pkg/foo/baz.go", "start_line": 42, "start_side": "RIGHT", "line": 47, "side": "RIGHT", "body": "<draft_comment>" }
-     ]
-   }
-   ```
+Default mode: run `<pr> post --dir <dir> --payload <dir>/payload.json` now, with no question.
 
-   ```bash
-   gh api --method POST repos/owner/repo/pulls/<number>/reviews --input "$OUT/review.json"
-   ```
+With `--confirm`, post only after the user's reply is an explicit "post all", and pass `--confirmed` only then. Anything else ("looks good", approval of the summary) posts nothing. A request to post only some comments means dropping the rest, building the payload again (Step 8), re-presenting, and waiting for "post all".
 
-   GitHub accepts or rejects the review whole. On an error (a `422` usually means a line outside the diff), nothing was posted: report the error and the comment it names, fix the anchor with the user, and retry only on a fresh "post all". Never fall back to posting comments one by one.
-4. **Report.** Give the review's `html_url` from the response and the number of comments posted.
+The script sends the whole review in one request, so GitHub accepts or rejects it whole. Never fall back to posting comments one by one, and never post through `gh pr comment` or `gh pr review`.
+
+On exit 0, the last line starts with `posted`: `posted <url> <review id> <event> <comment count>`. Read it the same way when this run sent the review and when it adopted a review that an earlier, interrupted run had sent. These exit codes mean the review is not posted:
+
+| Exit | Meaning | Action |
+|---|---|---|
+| 4 | This session is not the driver of the review, or the state conflicts with the request. | Post nothing, and tell the owner. |
+| 5 | `gh` acts as an account other than the one that opened the review. | Post nothing, and tell the owner which account the message names. |
+| 6 | The PR moved: it is not open, or its head is not the `commit_id`. It prints `moved <state> <head>`. | If the state is not `OPEN`, post nothing and tell the owner. Otherwise review the new commits first, anchor each comment again, and build the payload again with the printed head as `commit_id`, then run Steps 7 to 9 again on the result. Under `--confirm`, post only after a new "post all". |
+| 7 | A guard refused. It prints `refused: <reason>`. | Post nothing, and tell the owner the printed reason. |
+| 8 | GitHub rejected the review, and nothing was recorded as posted. It prints the response body. | Fix the anchor that the response names, and post again. Under `--confirm`, post again only after a new "post all". |
+
+Exit 2 and exit 3 are a usage error and any other failure. Tell the owner the message. After exit 3 the review may have reached GitHub, so run `<pr> post` once more with the same payload, which adopts that review rather than sending a second one. If it fails again, tell the owner.
+
+Last, tell the owner in one line, with the review link.
 
 ## Constraints
 
-- NEVER post before an explicit "post all", and never post any way other than Step 9's single `COMMENT` review. NEVER approve or request changes, whatever the verdict.
+- Never post any way other than `<pr> post`.
+- Never use `REQUEST_CHANGES`, never merge, never push to the PR branch, and never resolve a thread.
 - Don't comment on test files unless the test logic itself is buggy, or on generated code (protobuf, mocks) unless its generation config is wrong.
 - Don't nitpick formatting when the project has a formatter.
 - If the PR is too large to review thoroughly, say so and suggest the author split it.
