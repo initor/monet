@@ -75,9 +75,9 @@ When invoked:
    - The skill writes structured output to `reviews.md` at the repo root.
    - Scope: Go/K8s repos only (requires `go.mod`). For other languages, note the limitation and offer general review instead.
 
-5) PR review: diff analysis, posts with no confirmation and can approve; `--confirm` waits for "post all" (any posture: the skill clones the PR when needed):
+5) PR review: diff analysis, posts with no confirmation and can approve; `--confirm` waits for "post all" (any posture: the skill always works in a temp clone):
    - If the user shares a full PR URL and asks to "review this pull request" / "check PR" / "look at this PR", apply `monet:pr`.
-   - Checks out the PR locally, analyzes for correctness, safety, and craftsmanship.
+   - Checks out the PR in a temp clone, analyzes for correctness, safety, and craftsmanship.
    - Produces copy-paste-ready review comments with GitHub permalinks.
    - Posts with no confirmation: an APPROVE when the review finds nothing or only nits, else one COMMENT review carrying every inline comment, after re-checking the PR head and thread. With `--confirm` it posts only when the user says "post all". Never requests changes.
 

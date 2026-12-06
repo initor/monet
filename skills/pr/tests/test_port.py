@@ -143,11 +143,23 @@ class PrPort(unittest.TestCase):
         self.assertIn('A blocker or a suggestion that is dropped as a repeat, or that stays unverified, '
                       'still gives `COMMENT`, never `APPROVE`.', step)
         self.assertIn('A nit that is dropped as a repeat does not change the event.', step)
-        self.assertIn('When no comment is left to post, post one `COMMENT` review with an empty `comments` list.',
+        self.assertIn('When the drops of Steps 7 and 8 leave no comment to post, post one `COMMENT` review '
+                      'with an empty `comments` list.',
                       step)
         self.assertIn('say that the open point already stands on the PR and name where', step)
         self.assertIn('say in one sentence that one point is still being checked and that approval waits for it',
                       step)
+
+    def test_over_the_cap_applies_the_bound(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('if it holds more than 15, apply the Step 6 bound first', step)
+
+    def test_agent_routing_names_the_temp_clone(self):
+        text = (REPO / 'agents' / 'monet.md').read_text(encoding='utf-8')
+        block = text.split('5) PR review:', 1)[1].split('\n6) ', 1)[0]
+        self.assertIn('the skill always works in a temp clone', block)
+        self.assertNotIn('Checks out the PR locally', block)
+        self.assertNotIn('clones the PR when needed', block)
 
     def test_body_rule(self):
         step = self.step('Step 8: Choose the event and build the payload')
@@ -175,6 +187,9 @@ class PrPort(unittest.TestCase):
         self.assertIn('review the new commits first, anchor each comment again, and build the payload again',
                       step)
         self.assertRegex(step, r'(?i)posted')
+        # The head moved: the new commits go through Steps 7 to 9 again, and --confirm asks again.
+        self.assertIn('then run Steps 7 to 9 again on the result. Under `--confirm`, post only after a new '
+                      '"post all".', step)
 
     def test_constraints(self):
         body = self.step('Constraints')
