@@ -1460,7 +1460,9 @@ class ReplyCommand(unittest.TestCase):
                                                   ['api', 'repos/o/r/pulls/12/comments', '--paginate']])
         state = self.state()
         self.assertEqual(state['replies'], [dict(self.pending(at='2026-12-05T09:30:00.700Z'), id=6991)])
-        self.assertEqual((state['threads'][0]['status'], state['threads'][0]['pushbacks']), ('pushed-back', 1))
+        # The entry has no sidecar (it is from before the sidecar), so it reads as no pushback, whatever
+        # the flag of this run.
+        self.assertEqual(state['threads'], base_state()['threads'])
 
     def test_hand_written_reply_is_not_adopted(self):
         # Review Focus 4: the owner answers on the thread by hand in the GitHub UI, with other text.
@@ -1480,11 +1482,11 @@ class ReplyCommand(unittest.TestCase):
         self.assertEqual(len(self.posts()), 1)
         self.assertEqual(self.state()['replies'], [recorded, dict(self.pending(), id=7001)])
 
-    def first_send_fails(self):
+    def first_send_fails(self, *extra):
         """Send REPLY_TEXT on thread 101 at NOW, with a POST that fails, so that its entry stays pending.
         Then the body file holds OTHER_TEXT, the text of the retry."""
         self.routes(first=[{'match': '--method POST', 'stdout': '{"message":"Bad Gateway"}', 'code': 1}])
-        self.reply(code=8)
+        self.reply(*extra, code=8)
         self.assertEqual(self.state()['replies'], [self.pending(at=NOW)])
         self.body_file.write_bytes(OTHER_TEXT.encode('utf-8'))
 
@@ -1501,7 +1503,8 @@ class ReplyCommand(unittest.TestCase):
         self.assertEqual(self.posts(), [])
         state = self.state()
         self.assertEqual(state['replies'], [dict(self.pending(at=NOW), id=6991)])
-        self.assertEqual((state['threads'][0]['status'], state['threads'][0]['pushbacks']), ('pushed-back', 1))
+        # The reply that was sent was no pushback, so the --pushback of this run counts nothing.
+        self.assertEqual(state['threads'], base_state()['threads'])
 
     def test_changed_retry_posts_when_the_first_send_never_arrived(self):
         self.first_send_fails()
@@ -1536,6 +1539,54 @@ class ReplyCommand(unittest.TestCase):
         self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
         self.assertEqual(self.posts(), [])
         self.assertEqual(self.state()['replies'], [dict(self.pending(at=NOW), id=6991)])
+
+    def reply_files(self):
+        return sorted(p.name for p in self.dir.iterdir() if p.name.startswith('reply-'))
+
+    def test_adopted_pushback_counts_from_what_was_sent(self):
+        self.first_send_fails('--pushback')
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW)]))
+        # The retry has other text and no --pushback, but the reply that arrived was a pushback.
+        proc = self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, f'replied {URL}#discussion_r6991 6991\n')
+        self.assertEqual(self.posts(), [])
+        thread_101 = self.state()['threads'][0]
+        self.assertEqual((thread_101['status'], thread_101['pushbacks']), ('pushed-back', 1))
+        # So a later pushback on the thread is refused.
+        self.body_file.write_bytes(b'Third text.\n')
+        self.assertEqual(self.reply('--pushback', code=7).stdout, 'refused: pushback limit on thread 101\n')
+
+    def test_found_pushback_holds_a_new_pushback(self):
+        # The first pushback arrived and the author answered it: a new pushback would be the second.
+        self.first_send_fails('--pushback')
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        proc = self.reply('--pushback', code=7, now='2026-12-05T10:05:00Z')
+        self.assertEqual(proc.stdout, 'refused: pushback limit on thread 101\n')
+        self.assertEqual(self.posts(), [])
+        state = self.state()
+        self.assertEqual(state['replies'], [dict(self.pending(at=NOW), id=6991)])
+        self.assertEqual((state['threads'][0]['status'], state['threads'][0]['pushbacks']), ('pushed-back', 1))
+        # A plain answer still goes out, and counts no pushback.
+        self.routes(comments=json.dumps([self.comment(6991, created=NOW),
+                                         self.comment(6995, login='builder', created='2026-12-05T10:02:00Z')]))
+        self.reply(now='2026-12-05T10:06:00Z')
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.state()['threads'][0]['pushbacks'], 1)
+
+    def test_stale_entry_files_are_removed(self):
+        self.first_send_fails('--pushback')
+        a = f'reply-101-{sha256(REPLY_TEXT)[:16]}'
+        b = f'reply-101-{sha256(OTHER_TEXT)[:16]}'
+        self.assertEqual(self.reply_files(), [f'{a}.json', f'{a}.meta.json'])
+        self.assertEqual(json.loads((self.dir / f'{a}.meta.json').read_text(encoding='utf-8')), {'pushback': True})
+        self.assertEqual((self.dir / f'{a}.meta.json').stat().st_mode & 0o077, 0)
+        # The first send never arrived: its entry and its two files go, and the new reply keeps its own.
+        self.routes(comments='[]')
+        self.reply(now='2026-12-05T10:05:00Z')
+        self.assertEqual(self.reply_files(), [f'{b}.json', f'{b}.meta.json'])
+        self.assertEqual(json.loads((self.dir / f'{b}.meta.json').read_text(encoding='utf-8')), {'pushback': False})
+        self.assertEqual(self.state()['threads'], base_state()['threads'])
 
     def test_reply_to_an_unknown_thread(self):
         before = self.state()

@@ -563,6 +563,26 @@ function replyInput(dir, thread, sha) {
   return path.join(dir, `reply-${thread}-${sha.slice(0, 16)}.json`);
 }
 
+// replyMeta is the sidecar of the input file: {"pushback": bool}, what the
+// send was beside its text, as the state holds no field for it.
+function replyMeta(dir, thread, sha) {
+  return path.join(dir, `reply-${thread}-${sha.slice(0, 16)}.meta.json`);
+}
+
+// sentPushback is true when the send of an entry was a pushback. A missing or
+// broken sidecar (an entry from before the sidecar) reads as no pushback.
+function sentPushback(dir, entry) {
+  try { return JSON.parse(fs.readFileSync(replyMeta(dir, entry.thread, entry.sha256), 'utf8')).pushback === true; } catch (e) {
+    return false;
+  }
+}
+
+// countPushback records one pushback on the thread.
+function countPushback(thread) {
+  thread.pushbacks = (Number(thread.pushbacks) || 0) + 1;
+  thread.status = 'pushed-back';
+}
+
 // sentText returns the text that a pending entry sent, from its input file, or
 // null when that file is gone or holds another text.
 function sentText(dir, entry) {
@@ -577,12 +597,14 @@ function sentText(dir, entry) {
 // that each pending entry of the thread sent: by `me`, on the thread, with the
 // text of the entry, created after the entry was written (the time rule of
 // findPosted), and not recorded by any entry. A found entry gets the id of
-// its comment. An entry that is not found never reached GitHub and is removed,
+// its comment, and its pushback (from its sidecar) counts on the thread. An
+// entry that is not found never reached GitHub and is removed with its files,
 // except the one with the text of this run, which this run sends again.
 // It returns the entry whose comment answers this run (the one with the same
 // text, else the newest comment of the thread when it is ours), and the entry
 // to send again; both null when there is nothing of the kind.
-function resolvePending(dir, state, thread, body, sha) {
+function resolvePending(dir, state, threadState, body, sha) {
+  const thread = threadState.id;
   const pending = state.replies.filter((r) => r && r.thread === thread && isPending(r));
   if (!pending.length) return { adopted: null, resend: null };
   for (const entry of pending) {
@@ -607,6 +629,7 @@ function resolvePending(dir, state, thread, body, sha) {
     if (found) {
       entry.id = found.id;
       recorded.add(found.id);
+      if (sentPushback(dir, entry)) countPushback(threadState);
       const hit = { entry, comment: found };
       if (entry.sha256 === sha) same = hit;
       if (!last || found.id > last.comment.id) last = hit;
@@ -614,6 +637,13 @@ function resolvePending(dir, state, thread, body, sha) {
       resend = entry;
     } else {
       state.replies.splice(state.replies.indexOf(entry), 1);
+      // The files stay while another entry has the same thread and text: they
+      // are the record of what that entry sent.
+      if (!state.replies.some((r) => r && r.thread === thread && r.sha256 === entry.sha256)) {
+        for (const file of [replyInput(dir, thread, entry.sha256), replyMeta(dir, thread, entry.sha256)]) {
+          try { fs.rmSync(file, { force: true }); } catch (e) { /* best effort */ }
+        }
+      }
     }
   }
   const adopted = same || (last && last.comment.id === newest ? last : null);
@@ -635,10 +665,16 @@ function cmdReply(flags) {
   const state = loadState(dir);
   const thread = findThread(state, id);
   guardWrite(state, flags);
-  const pushbacks = Number(thread.pushbacks) || 0;
-  if (flags.pushback && pushbacks >= MAX_PUSHBACKS) throw new Outcome(7, `refused: pushback limit on thread ${id}`);
+  const limited = () => flags.pushback && (Number(thread.pushbacks) || 0) >= MAX_PUSHBACKS;
+  if (limited()) throw new Outcome(7, `refused: pushback limit on thread ${id}`);
   const sha = sha256(body);
-  const { adopted, resend } = resolvePending(dir, state, id, body, sha);
+  const { adopted, resend } = resolvePending(dir, state, thread, body, sha);
+  // A pushback that the resolution found counts too: a new one would pass the
+  // limit. Keep what the resolution learned from GitHub, and send nothing.
+  if (!adopted && limited()) {
+    saveState(dir, state);
+    throw new Outcome(7, `refused: pushback limit on thread ${id}`);
+  }
   let entry;
   let posted;
   if (adopted) {
@@ -653,6 +689,7 @@ function cmdReply(flags) {
     // a leading @) can change the text.
     const input = replyInput(dir, id, sha);
     writeJSONAtomic(input, { body });
+    writeJSONAtomic(replyMeta(dir, id, sha), { pushback: flags.pushback === true });
     saveState(dir, state);
     const { owner, repo, number } = state.pr;
     const res = ghRun(['api', '--method', 'POST', `repos/${owner}/${repo}/pulls/${number}/comments/${id}/replies`,
@@ -663,12 +700,10 @@ function cmdReply(flags) {
   if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0) {
     throw new RelayError(3, `pr: GitHub gave no valid comment id: ${JSON.stringify(posted)}`);
   }
-  // One write records the id, and the pushback with it.
+  // One write records the id, and the pushback of this run's own send with it.
+  // An adopted entry counted its own pushback in the resolution.
   entry.id = posted.id;
-  if (flags.pushback) {
-    thread.pushbacks = pushbacks + 1;
-    thread.status = 'pushed-back';
-  }
+  if (!adopted && flags.pushback) countPushback(thread);
   saveState(dir, state);
   const url = typeof posted.html_url === 'string' && posted.html_url ? posted.html_url : `${state.pr.url}#discussion_r${posted.id}`;
   return `replied ${url} ${posted.id}`;
