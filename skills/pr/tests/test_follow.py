@@ -19,13 +19,14 @@ HELD_RULE = (
     'an entry, whatever the status of the entries. A different point on the same path and line gets its own entry.',
     'The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with that '
     'point in the payload',
-    'until then it stays `open`.',
+    'point in the payload; until then the entry stays as it is.',
     'A comment of another point on the same path and line removes nothing. Every other entry stays as it is.',
 )
 HELD_RULE_GONE = (
     'It removes the entry of a point that this build posts as a comment',
     'that has no entry yet with the same path and line',
     'and leaves the file, and one that the check refutes leaves the file too',
+    'until then it stays `open`',
 )
 
 
@@ -141,6 +142,9 @@ class Follow(unittest.TestCase):
                       'start the watch again, and end the turn.', body)
         self.assertIn('fold its results into the pending drafts', body)
         self.assertIn('Pass `--confirmed` only after "post all"', body)
+        self.assertIn('After "post all", when `<pr> post` exits 0, remove from `<dir>/held.json` the entries of the '
+                      'points that the payload posted, by the remove rule of step 4 of A later round.', body)
+        self.assertIn('On exit 4, 5, or 7 after "post all", Reach the owner.', body)
 
     def test_reach_the_owner(self):
         body = self.section('Reach the owner')
@@ -166,7 +170,7 @@ class Follow(unittest.TestCase):
                 self.assertIn(needle, body)
         for gone in HELD_RULE_GONE:
             with self.subTest(gone=gone):
-                self.assertNotIn(gone, body)
+                self.assertNotIn(gone, ' '.join(self.text.split()))
         self.assertIn('When it exits 0, remove from `<dir>/held.json` the entries of the points that the payload '
                       'posted, by the remove rule of step 4.', body)
         self.assertIn('its entry leaves the file by the remove rule of step 4. One that the check refutes leaves the '

@@ -88,7 +88,7 @@ class PrPort(unittest.TestCase):
             'point as an entry, whatever the status of the entries. A different point on the same path and line '
             'gets its own entry.',
             'The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with '
-            'that point in the payload (Step 10); until then it stays `open`.',
+            'that point in the payload (Step 10); until then the entry stays as it is.',
             'A comment of another point on the same path and line removes nothing. Every other entry stays as it is.',
             'Only the thread pass of a later round changes the status of an entry (Step 11).',
         ):
@@ -96,7 +96,8 @@ class PrPort(unittest.TestCase):
                 self.assertIn(needle, step)
         for gone in ('It removes the entry of a point that this build posts as a comment',
                      'that has no entry yet with the same path and line',
-                     'Only a later round changes the status'):
+                     'Only a later round changes the status',
+                     'until then it stays `open`'):
             with self.subTest(gone=gone):
                 self.assertNotIn(gone, step)
         self.assertNotIn('replaces the entries of round', step)
@@ -249,6 +250,9 @@ class PrPort(unittest.TestCase):
         # The head moved: the new commits go through Steps 7 to 9 again, and --confirm asks again.
         self.assertIn('then run Steps 7 to 9 again on the result. Under `--confirm`, post only after a new '
                       '"post all".', step)
+        # Round 1 removes the held entries of posted points only on exit 0, in both modes.
+        self.assertIn('On exit 0, remove from `<dir>/held.json` the entries of the points that the payload posted, '
+                      'by the rule of Step 8.', step)
 
     def test_constraints(self):
         body = self.step('Constraints')
