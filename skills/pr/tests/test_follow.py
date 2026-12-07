@@ -1,0 +1,152 @@
+"""Contract tests for reference/follow.md, the text that follows the PR after the review."""
+import re
+import unittest
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parent.parent
+FOLLOW = SKILL / 'reference' / 'follow.md'
+HEADINGS = ['Start the watch', 'When the watch exits', 'A later round', 'Pushback and escalation',
+            'After an approval', 'With --confirm', 'Reach the owner', 'The end']
+# The verbs of pr.mjs: dir, init, status, set, and thread set (Task 4), decide,
+# ready, and post (Task 5), watch (Task 9), reply and delta-base (Task 10).
+VERBS = {'dir', 'init', 'status', 'set', 'thread', 'decide', 'ready', 'post', 'watch', 'reply', 'delta-base'}
+LATER_ROUND = ['HEAD', 'REPLY', 'RESOLVED', 'REOPENED', 'REVIEW_REQUESTED', 'DISMISSED', 'DRAFT']
+
+
+def raw_section(text, heading):
+    """Return the text under `## heading`, up to the next `## ` heading, as written."""
+    return text.split(f'\n## {heading}\n', 1)[1].split('\n## ', 1)[0]
+
+
+class Follow(unittest.TestCase):
+    def setUp(self):
+        self.text = FOLLOW.read_text(encoding='utf-8')
+
+    def section(self, heading):
+        return ' '.join(raw_section(self.text, heading).split())
+
+    def test_headings_in_order(self):
+        self.assertEqual(re.findall(r'(?m)^## (.*)$', self.text), HEADINGS)
+
+    def test_start_the_watch(self):
+        body = self.section('Start the watch')
+        self.assertIn('Run `<pr> watch --dir <dir>` as a background command, and end the turn.', body)
+        self.assertIn('Start no Monitor and no heartbeat: the session is told when the command exits.', body)
+        self.assertIn('Run one watch at a time.', body)
+
+    def test_when_the_watch_exits(self):
+        raw = raw_section(self.text, 'When the watch exits')
+        row = lambda word: re.search(r'(?m)^\| `' + word + r'` \|(.*)\|$', raw).group(1)
+        for word in LATER_ROUND:
+            with self.subTest(word=word):
+                self.assertIn('A later round', row(word))
+        self.assertIn('The end, with `merged`', row('MERGED'))
+        self.assertIn('The end, with `closed`', row('CLOSED'))
+        self.assertIn('The end, with `expired`', row('DEADLINE'))
+        for word in ('EXPIRED', 'PENDING'):
+            with self.subTest(word=word):
+                self.assertIn('Start the watch again, and do nothing else.', row(word))
+        self.assertIn('Only `--once` prints it.', row('PENDING'))
+        body = self.section('When the watch exits')
+        self.assertIn('If `MERGED`, `CLOSED`, or `DEADLINE` is among them, it wins: go to The end, and run no '
+                      'later round.', body)
+        self.assertIn('An exit with no line, or with a non-zero code, also starts a new watch, three times in a row '
+                      'at most. When the watch exits that way a fourth time in a row, start no new watch: Reach the '
+                      'owner.', body)
+        self.assertIn('A restart after `EXPIRED` or `PENDING` does not count toward the three', body)
+
+    def test_event_table_covers_every_event(self):
+        raw = raw_section(self.text, 'When the watch exits')
+        words = re.findall(r'(?m)^\| `([A-Z_]+)` \|', raw)
+        self.assertEqual(sorted(words), sorted(LATER_ROUND + ['MERGED', 'CLOSED', 'DEADLINE', 'EXPIRED', 'PENDING']))
+
+    def test_a_later_round(self):
+        body = self.section('A later round')
+        for needle in (
+            '<pr> delta-base --dir <dir> --clone <clone>',
+            '`WHOLE`',
+            'one agent per about 400 changed lines, at most the agent count',
+            'Keep only blockers and suggestions on lines in the delta.',
+            'Each new blocker gets the blocker check of Step 7.',
+            'For a blocker thread, a second agent checks a fixed or accepted verdict with only the thread and the '
+            'code. If it disagrees or gives no verdict, the thread stays open.',
+            'Record each verdict with `<pr> thread set`, with `--seen` set to the newest comment id of the thread.',
+            '<pr> thread set --dir <dir> --thread <id> --status <status> --seen <comment id>',
+            'After round 1, post no new nit, and no comment on a line outside the delta, unless it is a confirmed '
+            'blocker.',
+            'Reply on a thread only for a pushback or to answer a direct question from the author.',
+            'A fixed thread gets no reply.',
+            '<pr> ready --dir <dir> --delta-blockers <n>',
+            '<pr> post --dir <dir> --payload <dir>/payload.json --delta-blockers <n>',
+            'the payload is an `APPROVE` with the encouraging body and the new suggestions, if any.',
+            'Then start the watch again.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, body)
+
+    def test_held_points_hold_approval(self):
+        body = self.section('A later round')
+        self.assertIn('An open entry of `<dir>/held.json` holds approval: while one is open, post no `APPROVE`, '
+                      'also when `<pr> ready` prints `ready`.', body)
+        self.assertIn('The thread pass also covers each entry of `<dir>/held.json` whose status is `open`', body)
+
+    def test_head_moved_runs_the_round_again(self):
+        body = self.section('A later round')
+        self.assertIn('On exit 6 with the state `OPEN`, run the round again from step 1 on the new head.', body)
+
+    def test_pushback_and_escalation(self):
+        body = self.section('Pushback and escalation')
+        self.assertIn('Reply once, with `<pr> reply --pushback`, and name the specific concern that remains.', body)
+        self.assertIn('If the author disagrees again, run `<pr> thread set --status escalated`, post nothing more on '
+                      'that thread, and give the owner the thread link and both positions.', body)
+        self.assertIn('<pr> reply --dir <dir> --thread <id> --body-file <file> --pushback', body)
+        self.assertIn('<pr> decide --dir <dir> --text-file <file> --thread <id>', body)
+        self.assertIn('word for word, before it is acted on', body)
+        for answer in ('accept', 'hold', 'words to post'):
+            with self.subTest(answer=answer):
+                self.assertIn(f'**{answer.capitalize()}**', body)
+
+    def test_after_an_approval(self):
+        body = self.section('After an approval')
+        self.assertIn('The watch goes on.', body)
+        self.assertIn('New commits get a delta pass.', body)
+        self.assertIn('If they are clean and the approval stands, post nothing.', body)
+        self.assertIn('After `DISMISSED`, when they are clean, approve again.', body)
+        self.assertIn('A confirmed blocker gets a `COMMENT` review.', body)
+
+    def test_with_confirm(self):
+        body = self.section('With --confirm')
+        self.assertIn('<pr> set --dir <dir> --status waiting-owner --reason "drafts wait for post all"', body)
+        self.assertIn('fold', body)
+        self.assertIn('Pass `--confirmed` only after "post all"', body)
+
+    def test_reach_the_owner(self):
+        body = self.section('Reach the owner')
+        self.assertIn('Do all of these: set the status and the reason in the state, write the message in the chat, '
+                      'and send a push notification when that tool is available.', body)
+        for case in ('An escalated thread', 'An unverified blocker', 'Drafts that wait', 'A blocked post',
+                     'The end'):
+            with self.subTest(case=case):
+                self.assertIn(case, body)
+        self.assertRegex(body, r'exit 4, 5, or 7')
+
+    def test_the_end(self):
+        body = self.section('The end')
+        self.assertIn('<pr> set --dir <dir> --status done --reason <merged|closed|expired>', body)
+        self.assertIn('stop the watch if one runs', body)
+        self.assertIn('tell the owner in one line', body)
+
+    def test_no_variable_in_a_reference_file(self):
+        self.assertNotIn('${', self.text)
+
+    def test_names_only_real_commands(self):
+        used = set(re.findall(r'<pr> ([a-z-]+)', self.text))
+        self.assertTrue(used)
+        self.assertEqual(used - VERBS, set())
+
+    def test_ascii(self):
+        self.assertTrue(self.text.isascii())
+
+
+if __name__ == '__main__':
+    unittest.main()

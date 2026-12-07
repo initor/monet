@@ -59,7 +59,33 @@ class PrPort(unittest.TestCase):
             'Step 8: Choose the event and build the payload',
             'Step 9: Report',
             'Step 10: Post',
+            'Step 11: Follow the PR',
         ])
+
+    def test_description_names_the_follow(self):
+        desc = self.skill.frontmatter['description']
+        self.assertIn('else posts one COMMENT review, then follows the PR and approves when it is ready.', desc)
+        self.assertEqual(len(desc), 460)
+
+    def test_step_11_reads_follow(self):
+        step = self.step('Step 11: Follow the PR')
+        self.assertIn('When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it.', step)
+        self.assertIn('Without Node 22, say that the PR cannot be followed, run '
+                      '`<pr> set --dir <dir> --status done --reason "no node"`, and stop.', step)
+        self.assertIn('`<clone>`', step)
+        self.assertIn('TaskStop', self.skill.frontmatter['allowed-tools'])
+
+    def test_held_points_are_kept(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('Each time the payload is built, write each blocker or suggestion that is dropped as a repeat, '
+                      'and each blocker that stays unverified, to `<dir>/held.json` with `python3` and '
+                      '`json.dumps`.', step)
+        self.assertIn('A nit is never written to the file.', step)
+
+    def test_sampled_note_in_every_body(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('For a sampled diff, this body also says that the PR is too large to read whole, and it '
+                      'suggests a split.', step)
 
     def test_script_and_dir_are_named_in_arguments(self):
         args = self.step('Arguments')
@@ -67,7 +93,7 @@ class PrPort(unittest.TestCase):
         self.assertIn('`<dir>` is the output of `<pr> dir --url <pr-url> --data-dir ${user_config.data_dir}`.', args)
 
     def test_voice_loaded_by_skill_tool(self):
-        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill'])
+        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill', 'TaskStop'])
         voice = section(self.skill.body, 'Voice')
         self.assertIn('Before drafting in Step 6, load `monet:voice` with the Skill tool, '
                       'with `--no-ste` in the Skill args', voice)
@@ -166,6 +192,7 @@ class PrPort(unittest.TestCase):
         self.assertIn('the skill always works in a temp clone', block)
         self.assertNotIn('Checks out the PR locally', block)
         self.assertNotIn('clones the PR when needed', block)
+        self.assertIn('After the post, it follows the PR', block)
 
     def test_body_rule(self):
         step = self.step('Step 8: Choose the event and build the payload')

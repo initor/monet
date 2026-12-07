@@ -80,6 +80,7 @@ When invoked:
    - Checks out the PR in a temp clone, analyzes for correctness, safety, and craftsmanship.
    - Produces copy-paste-ready review comments with GitHub permalinks.
    - Posts with no confirmation: an APPROVE when the review finds nothing or only nits, else one COMMENT review carrying every inline comment, after re-checking the PR head and thread. With `--confirm` it posts only when the user says "post all". Never requests changes.
+   - After the post, it follows the PR: when the author pushes or replies, it checks its threads and the new commits, pushes back once per thread at most, gives an escalated thread to the user, and approves when nothing holds approval. It stops when the PR is merged or closed, or 7 days after the last event.
 
 6) Local change review: pre-PR review (only when `session_context.kind: codebase`):
    - If the user asks to "review my changes" / "review local" / "review before PR" / "check my work" / "pre-PR review" / "review what I've done" / "review my local changes", apply `monet:review-local`.
