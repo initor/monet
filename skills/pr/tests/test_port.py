@@ -70,8 +70,8 @@ class PrPort(unittest.TestCase):
     def test_step_11_reads_follow(self):
         step = self.step('Step 11: Follow the PR')
         self.assertIn('When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it.', step)
-        self.assertIn('Without Node 22, say that the PR cannot be followed, run '
-                      '`<pr> set --dir <dir> --status done --reason "no node"`, and stop.', step)
+        self.assertIn('Without Node 22, say that the PR cannot be followed, and run '
+                      '`<pr> set --dir <dir> --status done --reason "no node"`.', step)
         self.assertIn('`<clone>`', step)
         self.assertIn('TaskStop', self.skill.frontmatter['allowed-tools'])
 
@@ -122,7 +122,7 @@ class PrPort(unittest.TestCase):
         self.assertIn('`<dir>` is the output of `<pr> dir --url <pr-url> --data-dir ${user_config.data_dir}`.', args)
 
     def test_voice_loaded_by_skill_tool(self):
-        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill', 'TaskStop'])
+        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill', 'TaskStop', 'SendMessage'])
         voice = section(self.skill.body, 'Voice')
         self.assertIn('Before drafting in Step 6, load `monet:voice` with the Skill tool, '
                       'with `--no-ste` in the Skill args', voice)
@@ -274,8 +274,218 @@ class PrPort(unittest.TestCase):
     def test_script_paths_resolve(self):
         refs = {path for var, path, _ in skillkit.path_refs(self.text) if var == 'CLAUDE_SKILL_DIR'}
         self.assertIn('scripts/pr.mjs', refs)
+        self.assertIn('reference/relay.md', refs)
         for path in refs:
             self.assertTrue((SKILL / path).is_file(), path)
+        roots = {path for var, path, _ in skillkit.path_refs(self.text) if var == 'CLAUDE_PLUGIN_ROOT'}
+        self.assertEqual(roots, {'hooks/relay-ctl.mjs'})
+        for path in roots:
+            self.assertTrue((REPO / path).is_file(), path)
+
+    def test_resume_section(self):
+        body = self.skill.body
+        self.assertLess(body.index('\n## Resume\n'), body.index('\n## Step 1: Parse PR input\n'))
+        self.assertLess(body.index('\n## Preconditions\n'), body.index('\n## Resume\n'))
+        resume = self.step('Resume')
+        for needle in (
+            '<pr> status --dir <dir>',
+            'If `<pr> status` says that there is no state, or it prints `status done`, go to Step 1.',
+            'If it fails in any other way, the state cannot be read: tell the owner its message, and stop.',
+            '<pr> driver take --dir <dir>',
+            'If the driver is another session that `claude agents --json` shows as running, stop, and tell the '
+            'user its name.',
+            '--steal <session>',
+            '<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}"',
+            'Arm the relay as Step 3 does.',
+            '`<dir>/handoff/`',
+            'read `${CLAUDE_SKILL_DIR}/reference/follow.md`',
+            'start at "When the watch exits" with one `<pr> watch --dir <dir> --once`',
+            'The flags of the first run stay in force.',
+            'If this session already follows another PR, refuse the new URL, and tell the user to start a new '
+            'session for it.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        # Resume decides on `<pr> status` alone, and never opens a state with init.
+        self.assertNotIn('<pr> init', resume)
+        order = ['<pr> status', '<pr> driver take', '--skill-dir', 'Arm the relay', '<dir>/handoff/',
+                 '`head none`', 'reference/follow.md', '--once']
+        places = [resume.index(word) for word in order]
+        self.assertEqual(places, sorted(places))
+
+    def test_resume_runs_round_1_when_nothing_was_posted(self):
+        resume = self.step('Resume')
+        for needle in (
+            # The pinned sentence of the ruling.
+            'If `<pr> status` printed `head none`, no review is recorded as posted: run Steps 2 to 11 for '
+            'round 1, and do not follow the PR yet.',
+            'In that run, Step 3 does not run `init` and does not arm the relay again: the state exists, and '
+            'steps 1 and 3 above took the driver and armed the relay.',
+            'Take the review configuration and the flags from `config` and `mode` of `<dir>/state.json`, not '
+            'from this run.',
+            'Step 10 runs as written: when an earlier run sent this review, `<pr> post` adopts it rather than '
+            'send it again, so nothing posts twice, and under `--confirm` nothing posts before "post all".',
+            'If `<pr> status` printed a commit after `head`, the review was posted:',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        # Both branches of step 5 fit the bullet that sends a live state to the steps below.
+        self.assertIn('Otherwise the review is live. Resume it with the steps below. Start no fresh review from here, '
+                      'and run Steps 2 to 11 only when step 5 says so.', resume)
+        self.assertNotIn('run none of Steps 1 to 11', resume)
+        self.assertNotIn('Never run Step 1', resume)
+        # Only the branch with a posted review reads follow.md and watches.
+        head_none = resume.index('`head none`')
+        posted = resume.index('printed a commit after `head`')
+        self.assertLess(head_none, posted)
+        self.assertLess(posted, resume.index('reference/follow.md'))
+        self.assertNotIn('--once', resume[head_none:posted])
+
+    def test_resume_follows_means_sent_to_follow_md(self):
+        # A session whose round 1 did not post does not follow the PR, so a second URL reaches round 1.
+        resume = self.step('Resume')
+        define = ('A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 '
+                  'below, until The end of `follow.md` ends the review.')
+        self.assertIn(define, resume)
+        self.assertIn('If it already follows this PR, say so, and change nothing.', resume)
+        self.assertLess(resume.index(define), resume.index('If this session already follows another PR'))
+
+    def test_resume_refuses_a_second_review(self):
+        # One review per session: the refusal rests on the review that the session holds, not only on follows.
+        resume = self.step('Resume')
+        hold = ('A session holds a review when it started or resumed that review in this session (Step 3, or '
+                'step 1 below), until `<pr> status` of that review prints `status done`.')
+        refuse = ('If this session holds a review of another PR, refuse the new URL in the same way, also when '
+                  'round 1 of that review did not post, and also when this session handed it off and only '
+                  'carries messages ("After the handoff" of `relay.md`).')
+        same = 'If it already follows this PR, say so, and change nothing.'
+        for needle in (hold, refuse, same):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        self.assertLess(resume.index(hold), resume.index(refuse))
+        self.assertLess(resume.index(refuse), resume.index(same))
+
+    def test_resume_borrows_the_rules_of_step_1(self):
+        resume = self.step('Resume')
+        self.assertIn('Parse the PR URL and compute `<dir>` by the rules of Step 1, and ask for the URL as Step 1 '
+                      'does when there is none. This does not start a fresh review.', resume)
+        self.assertNotIn('as Step 1 says', resume)
+
+    def test_resume_names_a_driver_with_no_name(self):
+        resume = self.step('Resume')
+        pinned = 'shows as running, stop, and tell the user its name.'
+        self.assertIn(pinned + ' When that line gives no name, tell the user its id.', resume)
+
+    def test_resume_moves_the_origin_to_the_owner(self):
+        resume = self.step('Resume')
+        for needle in (
+            'In a session that the relay did not start (the owner gave the URL here), run '
+            '`<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}" --origin` instead, so that a later session '
+            'that the relay starts reaches the owner here.',
+            'A session that the relay started does not pass `--origin`, so `origin_session` stays the session of '
+            'the owner.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        self.assertLess(resume.index('--origin'), resume.index('Arm the relay'))
+
+    def test_resume_round_1_reaches_the_owner_after_a_relay(self):
+        resume = self.step('Resume')
+        send = ('In a session that the relay started, also send the report of Step 9, with every draft, and each '
+                'message of Step 10 to the owner (the wait for "post all", a blocked post, and the line with the '
+                'review link) with SendMessage to the session in `origin_session` of the state.')
+        back = 'The owner\'s "post all" then comes back through that session, as "After the handoff" of `relay.md` says.'
+        for needle in (send, back):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        # It belongs to the branch with nothing posted.
+        self.assertLess(resume.index('`head none`'), resume.index(send))
+        self.assertLess(resume.index(back), resume.index('printed a commit after `head`'))
+
+    def test_resume_catches_up_once(self):
+        resume = self.step('Resume')
+        catch_up = ('Otherwise, run "A later round" once as the catch-up, whatever the lines of that exit are, also '
+                    'for `PENDING` and for an exit with no line.')
+        for needle in (
+            'start at "When the watch exits" with one `<pr> watch --dir <dir> --once`',
+            'If `MERGED`, `CLOSED`, or `DEADLINE` is among them, it wins: go to The end.',
+            'A non-zero exit is handled as "When the watch exits" says.',
+            catch_up,
+            'For this exit, the catch-up takes the place of the table of "When the watch exits".',
+            'Step 8 of "A later round" starts the watch.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        self.assertNotIn('counts for nothing', resume)
+        order = ['--once', 'it wins: go to The end', 'A non-zero exit', catch_up, 'Step 8 of "A later round"']
+        places = [resume.index(word) for word in order]
+        self.assertEqual(places, sorted(places))
+
+    def test_relay_ctl_verbs_are_real(self):
+        from test_relay import relay_ctl_verbs
+        used = set(re.findall(r'relay-ctl\.mjs"? ([a-z]+)', self.text))
+        self.assertEqual(used, {'arm', 'disarm'})
+        self.assertEqual(used - relay_ctl_verbs(), set())
+
+    def test_resume_names_only_real_commands(self):
+        source = (SKILL / 'scripts' / 'pr.mjs').read_text(encoding='utf-8')
+        table = source.split('const FLAGS = {', 1)[1].split('\n};', 1)[0]
+        flags = {}
+        for verb, values, switches in re.findall(
+                r"^\s*'?([a-z -]+?)'?: \{ values: \[([^\]]*)\], switches: \[([^\]]*)\] \},$", table, re.M):
+            flags[verb] = set(re.findall(r"'([a-z-]+)'", values + switches))
+        text = section(self.skill.body, 'Resume') + ' ' + self.step('Step 3: Clone the PR and open the state')
+        used = re.findall(r'`(<pr> [^`]*)`', text)
+        self.assertTrue(used)
+        for span in used:
+            words = span.split()[1:]
+            verb = ' '.join(words[:2]) if words[0] in ('driver', 'thread') else words[0]
+            with self.subTest(span=span):
+                self.assertIn(verb, flags)
+                self.assertEqual(set(re.findall(r'--([a-z-]+)', span)) - flags[verb], set())
+        ctl = (REPO / 'hooks' / 'relay-ctl.mjs').read_text(encoding='utf-8')
+        self.assertIn('relay-ctl.mjs arm --procedure <abs path>', ctl)
+
+    def test_step_3_arms_the_relay(self):
+        step = self.step('Step 3: Clone the PR and open the state')
+        self.assertIn('cp "${CLAUDE_SKILL_DIR}/reference/relay.md" <dir>/relay.md', step)
+        self.assertIn('node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" arm --procedure <dir>/relay.md', step)
+        self.assertIn('If arming fails, go on, and tell the owner that this review has no relay.', step)
+        self.assertLess(step.index('<pr> init'), step.index('relay-ctl.mjs" arm'))
+
+    def test_init_moves_only_a_done_state_aside(self):
+        step = self.step('Step 3: Clone the PR and open the state')
+        self.assertIn('`init` makes this session the driver of the review. It moves an earlier state dir of this '
+                      'PR aside only when its status is `done`. For any other state it exits 4 with '
+                      '`state exists: <status>`, since Resume handles a live state.', step)
+        self.assertNotIn('it renames an earlier state dir of this PR aside', step)
+
+    def paragraphs(self, heading):
+        raw = self.skill.body.split(f'## {heading}\n', 1)[1].split('\n## ', 1)[0]
+        return [' '.join(p.split()) for p in raw.split('\n\n') if p.strip()]
+
+    def test_step_11_posted_nothing_keeps_the_relay(self):
+        # The state is still live, and Step 10 can still post later in this session.
+        paras = self.paragraphs('Step 11: Follow the PR')
+        self.assertEqual(paras[0], 'When Step 10 posted nothing, there is nothing to follow.')
+        self.assertNotIn('disarm', paras[0])
+
+    def test_step_11_disarms_without_node_22(self):
+        # The stop sets the status done, so it is an end: the disarm runs whether or not set failed.
+        node = [p for p in self.paragraphs('Step 11: Follow the PR') if 'Without Node 22' in p]
+        self.assertEqual(len(node), 1)
+        node = node[0]
+        for needle in (
+            'Without Node 22, say that the PR cannot be followed, and run '
+            '`<pr> set --dir <dir> --status done --reason "no node"`.',
+            'If that `set` command fails, tell the owner its message.',
+            'In both cases, the session follows nothing: run '
+            '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, node)
+        self.assertNotIn('If that command fails too', node)
+        self.assertLess(node.index('`set` command fails'), node.index('disarm'))
 
     def test_names_no_other_skill_md(self):
         self.assertEqual(skillkit.skill_md_refs(self.text, 'pr'), [])

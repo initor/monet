@@ -12,6 +12,7 @@ allowed-tools:
   - AskUserQuestion
   - Skill
   - TaskStop
+  - SendMessage
 ---
 
 ## Overview
@@ -67,6 +68,28 @@ Parse `$ARGUMENTS` for:
 
 Requires the `gh` CLI authenticated (`gh auth status`) and `node` on the PATH. If `gh` is not authenticated, tell the user to run `gh auth login` and stop. If `node` is missing, say so and stop. Being inside the target repo is NOT required: Step 3 works in a temp clone.
 
+## Resume
+
+A review can outlive its session. This section runs before Step 1, and it decides between a fresh review and a saved one.
+
+A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 below, until The end of `follow.md` ends the review. If this session already follows another PR, refuse the new URL, and tell the user to start a new session for it. A session holds a review when it started or resumed that review in this session (Step 3, or step 1 below), until `<pr> status` of that review prints `status done`. If this session holds a review of another PR, refuse the new URL in the same way, also when round 1 of that review did not post, and also when this session handed it off and only carries messages ("After the handoff" of `relay.md`). If it already follows this PR, say so, and change nothing.
+
+Parse the PR URL and compute `<dir>` by the rules of Step 1, and ask for the URL as Step 1 does when there is none. This does not start a fresh review. Then run `<pr> status --dir <dir>`, and decide on its output alone:
+
+- If `<pr> status` says that there is no state, or it prints `status done`, go to Step 1. No state is exit 2 with `no state at <file>`. For a `done` state, `init` in Step 3 moves the old state aside.
+- If it fails in any other way, the state cannot be read: tell the owner its message, and stop.
+- Otherwise the review is live. Resume it with the steps below. Start no fresh review from here, and run Steps 2 to 11 only when step 5 says so.
+
+1. Run `<pr> driver take --dir <dir>`. Exit 0 means that this session drives now: the driver was free, or it was this session already. Exit 4 prints `driver <session> <name>`: another session drives. If the driver is another session that `claude agents --json` shows as running, stop, and tell the user its name. When that line gives no name, tell the user its id. Otherwise that session no longer runs: run `<pr> driver take --dir <dir> --steal <session>`, with the id that exit 4 printed. If that exits 4 too, stop, and tell the user the line that it printed.
+2. Run `<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}"`, since a plugin update moves the skill dir. In a session that the relay did not start (the owner gave the URL here), run `<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}" --origin` instead, so that a later session that the relay starts reaches the owner here. A session that the relay started does not pass `--origin`, so `origin_session` stays the session of the owner.
+3. Arm the relay as Step 3 does.
+4. If `<dir>/handoff/` holds a file, read the newest one. It says what was done, what comes next, and which escalations are open.
+5. Decide on the `head` line of the `<pr> status` output.
+   - If `<pr> status` printed `head none`, no review is recorded as posted: run Steps 2 to 11 for round 1, and do not follow the PR yet. In that run, Step 3 does not run `init` and does not arm the relay again: the state exists, and steps 1 and 3 above took the driver and armed the relay. Take the review configuration and the flags from `config` and `mode` of `<dir>/state.json`, not from this run. Step 10 runs as written: when an earlier run sent this review, `<pr> post` adopts it rather than send it again, so nothing posts twice, and under `--confirm` nothing posts before "post all". In a session that the relay started, also send the report of Step 9, with every draft, and each message of Step 10 to the owner (the wait for "post all", a blocked post, and the line with the review link) with SendMessage to the session in `origin_session` of the state. The owner's "post all" then comes back through that session, as "After the handoff" of `relay.md` says. When Step 10 posted, Step 11 starts the follow.
+   - If `<pr> status` printed a commit after `head`, the review was posted: follow the PR. If a watch of this review still runs as a background command of this session, stop it with TaskStop. Then read `${CLAUDE_SKILL_DIR}/reference/follow.md`, and start at "When the watch exits" with one `<pr> watch --dir <dir> --once`, run in the foreground. It brings the baseline of the watch up to date. When the handoff lists event lines under Next, they and the lines of that exit make one exit. If `MERGED`, `CLOSED`, or `DEADLINE` is among them, it wins: go to The end. A non-zero exit is handled as "When the watch exits" says. Otherwise, run "A later round" once as the catch-up, whatever the lines of that exit are, also for `PENDING` and for an exit with no line. For this exit, the catch-up takes the place of the table of "When the watch exits". A crash can lose the lines of the last exit, and the round reads what GitHub shows now. Step 8 of "A later round" starts the watch. In that file, `<clone>` is the path that Step 3 sets as `CLONE_DIR`.
+
+The flags of the first run stay in force. Flags given with this URL now change nothing, so say so when they differ.
+
 ## Step 1: Parse PR input
 
 Accept a full GitHub PR URL (e.g. `https://github.com/org/repo/pull/123`). Parse `owner`, `repo`, `number` with `github.com/([^/]+)/([^/]+)/pull/(\d+)`. Reject anything not matching the `github.com` host or this pattern. If input is not a valid PR URL, use AskUserQuestion: "Paste the full GitHub PR URL (e.g. https://github.com/org/repo/pull/123)". Construct the repo slug `owner/repo`, and compute `<dir>` from the URL as the Arguments section says.
@@ -97,7 +120,16 @@ Check out the PR in that clone (`gh pr checkout <number>`); if checkout fails, r
 <pr> init --dir <dir> --url <pr-url> --skill-dir "${CLAUDE_SKILL_DIR}"
 ```
 
-Add the flags of this run: `--confirm` and `--html` when they were given, `--domain "<domain>"` when `domain` is set, `--agents <agent_count>`, and `--model <agent_model>`. `init` makes this session the driver of the review, and it renames an earlier state dir of this PR aside. If it exits non-zero, report its message and stop.
+Add the flags of this run: `--confirm` and `--html` when they were given, `--domain "<domain>"` when `domain` is set, `--agents <agent_count>`, and `--model <agent_model>`. `init` makes this session the driver of the review. It moves an earlier state dir of this PR aside only when its status is `done`. For any other state it exits 4 with `state exists: <status>`, since Resume handles a live state. If it exits non-zero, report its message and stop.
+
+Then arm the relay for this session, so that a full context hands the review to a new background session:
+
+```bash
+cp "${CLAUDE_SKILL_DIR}/reference/relay.md" <dir>/relay.md
+node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" arm --procedure <dir>/relay.md
+```
+
+If arming fails, go on, and tell the owner that this review has no relay.
 
 Then gather metadata:
 
@@ -267,7 +299,7 @@ Last, tell the owner in one line, with the review link.
 
 When Step 10 posted nothing, there is nothing to follow.
 
-The watch needs Node 22, so check it first, with `node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'`. Without Node 22, say that the PR cannot be followed, run `<pr> set --dir <dir> --status done --reason "no node"`, and stop. If that command fails too, tell the owner its message, and stop.
+The watch needs Node 22, so check it first, with `node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'`. Without Node 22, say that the PR cannot be followed, and run `<pr> set --dir <dir> --status done --reason "no node"`. If that `set` command fails, tell the owner its message. In both cases, the session follows nothing: run `node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.
 
 When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it. It watches the PR in the background, runs a later round when the author pushes or replies, and approves when nothing holds approval. In that file, `<clone>` is the path of the keyed temp clone of Step 3 (the path that Step 3 sets as `CLONE_DIR`).
 

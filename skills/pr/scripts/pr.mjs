@@ -6,7 +6,7 @@
 //                    [--domain <t>] [--agents <n>] [--model <m>]
 //   node pr.mjs status --dir <d>
 //   node pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>]
-//                   [--domain <t>] [--skill-dir <path>] [--reviewed-head <sha>]
+//                   [--domain <t>] [--skill-dir <path>] [--reviewed-head <sha>] [--origin]
 //   node pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]
 //   node pr.mjs decide --dir <d> --text-file <file> [--thread <id>]
 //   node pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]
@@ -60,7 +60,7 @@ const USAGE = [
   'usage: pr.mjs dir --url <pr-url> --data-dir <path>',
   '       pr.mjs init --dir <d> --url <u> --skill-dir <path> [--confirm] [--html] [--domain <t>] [--agents <n>] [--model <m>]',
   '       pr.mjs status --dir <d>',
-  '       pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>] [--domain <t>] [--skill-dir <path>] [--reviewed-head <sha>]',
+  '       pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>] [--domain <t>] [--skill-dir <path>] [--reviewed-head <sha>] [--origin]',
   '       pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]',
   '       pr.mjs decide --dir <d> --text-file <file> [--thread <id>]',
   '       pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]',
@@ -84,7 +84,7 @@ const FLAGS = {
   dir: { values: ['url', 'data-dir'], switches: [] },
   init: { values: ['dir', 'url', 'skill-dir', 'domain', 'agents', 'model'], switches: ['confirm', 'html'] },
   status: { values: ['dir'], switches: [] },
-  set: { values: ['dir', 'status', 'reason', 'sampled', 'domain', 'skill-dir', 'reviewed-head'], switches: [] },
+  set: { values: ['dir', 'status', 'reason', 'sampled', 'domain', 'skill-dir', 'reviewed-head'], switches: ['origin'] },
   'thread set': { values: ['dir', 'thread', 'status', 'seen'], switches: [] },
   decide: { values: ['dir', 'text-file', 'thread'], switches: [] },
   ready: { values: ['dir', 'delta-blockers'], switches: ['delta-sampled'] },
@@ -361,11 +361,12 @@ function driverLine(driver) {
 }
 
 // cmdSet applies every given flag, or none of them when one is bad. A new
-// status replaces the reason, so that a stale reason never stays.
+// status replaces the reason, so that a stale reason never stays. --origin
+// makes this session the origin_session, the session of the owner.
 function cmdSet(flags) {
   need(flags, 'dir');
   if (flags.status === undefined && flags.reason !== undefined) throw usageError('--reason needs --status');
-  const names = ['status', 'sampled', 'domain', 'skill-dir', 'reviewed-head'];
+  const names = ['status', 'sampled', 'domain', 'skill-dir', 'reviewed-head', 'origin'];
   if (!names.some((n) => flags[n] !== undefined)) throw usageError('nothing to set');
   const state = loadState(flags.dir);
   if (flags.status !== undefined) {
@@ -379,6 +380,7 @@ function cmdSet(flags) {
     if (!FULL_SHA.test(flags['reviewed-head'])) throw usageError('--reviewed-head must be 40 lowercase hex characters');
     state.reviewed_head = flags['reviewed-head'];
   }
+  if (flags.origin === true) state.origin_session = needSession();
   saveState(flags.dir, state);
   return '';
 }

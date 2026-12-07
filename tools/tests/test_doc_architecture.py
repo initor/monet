@@ -200,6 +200,12 @@ class ArchitectureDoc(unittest.TestCase):
                                   r"session in the hook's state dir, and that config wins "
                                   r"over the project file\.$")
 
+    def test_hook_names_the_pr_skill(self):
+        body = section(doc_text(), "hook")
+        self.assertSentence(body, r"^`/monet:pr` arms the relay for its own session at the start "
+                                  r"of each review, so a review that lasts for days hands itself "
+                                  r"to a new background session\.$")
+
     def test_readme_links_the_source_design(self):
         lines = (ROOT / "README.md").read_text(encoding="utf-8").split("\n")
         line = ("- [Source design](docs/design/source.md): how the source skill "
