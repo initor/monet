@@ -129,6 +129,20 @@ class RelayLib(unittest.TestCase):
         self.assertEqual(out, {"code": 2, "message": "relay: no permission mode found for this session, "
                                                      "so pass --mode <mode>", "relayError": True, "called": 0})
 
+    def test_read_json_of_no_object_is_empty(self):
+        cases = {"five": "5", "text": '"x"', "list": "[1]", "null": "null", "broken": "{", "obj": '{"a": 1}'}
+        for name, text in cases.items():
+            (self.tmp / f"{name}.json").write_text(text, encoding="utf-8")
+        out = self.node(f"const dir = {json.dumps(str(self.tmp))};\n"
+                        f"console.log(JSON.stringify(Object.fromEntries({json.dumps(list(cases))}"
+                        ".map(n => [n, lib.readJSON(`${dir}/${n}.json`)]))));")
+        self.assertEqual(out, {"five": {}, "text": {}, "list": {}, "null": {}, "broken": {}, "obj": {"a": 1}})
+        # mute of a state file that holds a list writes a state that is muted.
+        self.hook_state([1])
+        self.node("lib.mute(); console.log('null');")
+        state = json.loads((self.state_dir / "monet-relay-sess-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(state, {"muted": True})
+
     def test_next_name(self):
         out = self.node("console.log(JSON.stringify(['gang demo', 'gang demo 2', 'v 9', 'x  10', '7', 'a 0']"
                         ".map(lib.nextName)));")

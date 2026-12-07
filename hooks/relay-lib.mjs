@@ -49,9 +49,12 @@ export function sessionConfigPath() {
   return sid ? path.join(stateDir(), `monet-relay-${sid}.config.json`) : '';
 }
 
-// readJSON returns the object in a file, or {} when it is missing or broken.
+// readJSON returns the object in a file, or {} when it is missing, broken, or
+// holds no plain object (a number, a string, null, or an array).
 export function readJSON(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (e) { return {}; }
+  let value;
+  try { value = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return {}; }
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
 // writeJSONAtomic writes a new file in the dir of `file`, with mode 0600, and
