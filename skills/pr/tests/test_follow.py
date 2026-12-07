@@ -98,6 +98,8 @@ class Follow(unittest.TestCase):
             '<pr> post --dir <dir> --payload <dir>/payload.json --delta-blockers <n>',
             'the payload is an `APPROVE` with the encouraging body and the new suggestions, if any.',
             'Then start the watch again.',
+            'When a round ends with nothing to post, record its head with '
+            '`<pr> set --dir <dir> --reviewed-head <head>`, so that the next delta starts there.',
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, body)

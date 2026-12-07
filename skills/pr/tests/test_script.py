@@ -227,6 +227,30 @@ class StateCommands(unittest.TestCase):
                 self.run_pr('set', '--dir', str(self.dir), *args, code=2)
                 self.assertEqual(self.state(), before)
 
+    def test_set_reviewed_head(self):
+        self.init()
+        before = self.state()
+        sha = 'a' * 20 + '0123456789abcdef0123'
+        proc = self.run_pr('set', '--dir', str(self.dir), '--reviewed-head', sha)
+        self.assertEqual(proc.stdout, '')
+        before['reviewed_head'] = sha
+        self.assertEqual(self.state(), before)
+        self.assertIn(f'\nhead {sha}\n', self.run_pr('status', '--dir', str(self.dir)).stdout)
+        # Beside another flag in one call, both are written.
+        other = 'f' * 40
+        self.run_pr('set', '--dir', str(self.dir), '--reviewed-head', other, '--sampled', 'true')
+        state = self.state()
+        self.assertEqual((state['reviewed_head'], state['sampled']), (other, True))
+
+    def test_set_reviewed_head_refuses_a_bad_sha(self):
+        self.init()
+        before = self.state_file.read_bytes()
+        for value in ('abc1234', 'A' * 40, 'not-a-sha', 'a' * 41, 'g' * 40, ''):
+            for extra in ([], ['--sampled', 'true']):
+                with self.subTest(value=value, extra=extra):
+                    self.run_pr('set', '--dir', str(self.dir), '--reviewed-head', value, *extra, code=2)
+                    self.assertEqual(self.state_file.read_bytes(), before)
+
     def test_thread_set_and_seen(self):
         self.with_threads()
         self.run_pr('thread', 'set', '--dir', str(self.dir), '--thread', '101', '--status', 'pushed-back')
@@ -751,6 +775,92 @@ class PostCommand(unittest.TestCase):
         proc = self.run_pr('ready', '--dir', str(self.dir), '--delta-blockers', '0')
         self.assertEqual(proc.stdout, 'ready\n')
         self.run_pr('ready', '--dir', str(self.dir), '--delta-blockers', 'x', code=2)
+
+    def ready(self):
+        return self.run_pr('ready', '--dir', str(self.dir)).stdout
+
+    def round_threads(self, event, *threads):
+        """Set threads of round 2, and rounds 1 and 2, round 2 with `event` (no event key when it is 'none')."""
+        rounds = [{'n': 1, 'head': HEAD, 'event': 'COMMENT', 'review_id': 898},
+                  {'n': 2, 'head': HEAD, 'event': event, 'review_id': 899}]
+        if event == 'none':
+            del rounds[1]['event']
+        self.edit_state(rounds=rounds, threads=[dict(t, round=2) for t in threads])
+
+    def write_held(self, entries):
+        text = entries if isinstance(entries, str) else json.dumps(entries)
+        (self.dir / 'held.json').write_text(text, encoding='utf-8')
+
+    def held(self, status, kind='repeat', path='a.go', line=7):
+        return {'round': 2, 'kind': kind, 'severity': 'suggestion', 'path': path, 'line': line,
+                'where': '', 'note': 'n', 'status': status}
+
+    def test_ready_skips_a_suggestion_of_an_approve_round(self):
+        self.round_threads('APPROVE', thread(101, 'suggestion', 'open'))
+        self.assertEqual(self.ready(), 'ready\n')
+        # An APPROVE is not refused for it.
+        self.payload(event='APPROVE', comments=(NIT,), severities=('nit',))
+        self.routes(comments=json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]))
+        self.assertEqual(self.post().stdout, f'posted {REVIEW_URL} 900 APPROVE 1\n')
+        # The skip is for an open suggestion only: a blocker, a pushed-back, or an escalated thread still holds.
+        cases = {
+            'thread 102 blocker open': thread(102, 'blocker', 'open'),
+            'thread 103 suggestion pushed-back': thread(103, 'suggestion', 'pushed-back'),
+            'thread 104 escalated': thread(104, 'suggestion', 'escalated'),
+        }
+        for reason, t in cases.items():
+            with self.subTest(reason=reason):
+                self.write_state(self.base_state())
+                self.round_threads('APPROVE', thread(101, 'suggestion', 'open'), t)
+                self.assertEqual(self.ready(), f'hold: {reason}\n')
+
+    def test_ready_holds_a_suggestion_of_a_comment_round(self):
+        self.round_threads('COMMENT', thread(101, 'suggestion', 'open'))
+        self.assertEqual(self.ready(), 'hold: thread 101 suggestion open\n')
+
+    def test_ready_holds_a_suggestion_whose_round_has_no_event(self):
+        for event in (None, 'none'):
+            with self.subTest(event=event):
+                self.round_threads(event, thread(101, 'suggestion', 'open'))
+                self.assertEqual(self.ready(), 'hold: thread 101 suggestion open\n')
+        # A round that is not in the state holds too.
+        self.edit_state(rounds=[{'n': 1, 'head': HEAD, 'event': 'APPROVE', 'review_id': 898}])
+        self.assertEqual(self.ready(), 'hold: thread 101 suggestion open\n')
+
+    def test_ready_holds_an_open_held_entry(self):
+        self.write_held([self.held('open')])
+        self.assertEqual(self.ready(), 'hold: held repeat a.go:7\n')
+        # Thread reasons first, then the held reasons in file order. An entry that is not an object, or
+        # has no string status, counts as open.
+        self.edit_state(threads=[thread(101, 'blocker', 'open')])
+        no_status = self.held('open', kind='unverified', path='c.go', line=3)
+        del no_status['status']
+        self.write_held([self.held('open', path='z.go', line=1), self.held('fixed'), 'x',
+                         dict(self.held('open'), status=5), no_status, {}, self.held('open', path='b.go', line=2)])
+        self.assertEqual(self.ready(), 'hold: thread 101 blocker open; held repeat z.go:1; held entry 3 unreadable; '
+                         'held repeat a.go:7; held unverified c.go:3; held ? ?:?; held repeat b.go:2\n')
+
+    def test_ready_ignores_a_closed_held_entry(self):
+        self.write_held([self.held('fixed'), self.held('accepted', kind='unverified')])
+        self.assertEqual(self.ready(), 'ready\n')
+        self.write_held([])
+        self.assertEqual(self.ready(), 'ready\n')
+
+    def test_ready_holds_on_an_unreadable_held_file(self):
+        for text in ('[{not json', json.dumps({'status': 'fixed'})):
+            with self.subTest(text=text):
+                self.write_held(text)
+                self.assertEqual(self.ready(), 'hold: held.json unreadable\n')
+
+    def test_post_refuses_an_approve_with_an_open_held_entry(self):
+        self.write_held([self.held('open')])
+        self.payload(event='APPROVE', comments=(NIT,), severities=('nit',))
+        before = self.state()
+        self.assert_refused(self.post(code=7), before, 'approval held by held repeat a.go:7')
+        # A COMMENT review is not refused for it.
+        self.payload()
+        self.routes(comments=self.posted_comments())
+        self.assertEqual(self.post().stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
 
 
 def at(seconds):
@@ -1794,6 +1904,21 @@ class DriverCommands(unittest.TestCase):
         self.assertEqual((proc.stdout, proc.stderr),
                          ('', 'relay: no permission mode found for this session, so pass --mode <mode>\n'))
 
+    def test_kickoff_needs_a_session(self):
+        handoff = self.tmp / 'h1.md'
+        handoff.write_text('Done.\n', encoding='utf-8')
+        take = self.driver('take', sid='', code=2)
+        self.assertEqual(take.stdout, '')
+        # With a free driver and with a driver, as driver take gives with no session id.
+        for driver in (None, {'session': 'sess-1', 'name': 'first', 'at': NOW}):
+            with self.subTest(driver=driver):
+                self.edit_state(driver=driver)
+                before = self.state()
+                proc = self.run_pr('kickoff', '--dir', str(self.dir), '--handoff', str(handoff), '--mode', 'plan',
+                                   sid='', code=2)
+                self.assertEqual((proc.stdout, proc.stderr), ('', take.stderr))
+                self.assertEqual(self.state(), before)
+
     def test_init_refuses_a_live_state(self):
         for status in ('reviewing', 'watching', 'waiting-owner', 'approved'):
             with self.subTest(status=status):
@@ -1861,7 +1986,8 @@ class DriverCommands(unittest.TestCase):
         ]
         bad = [None, {}, 'o/r#12', {'owner': 'o', 'repo': 'r'}, {'owner': 'o', 'repo': 'r', 'number': '12'},
                {'owner': 'o', 'repo': 'r', 'number': 1.5}, {'owner': 5, 'repo': 'r', 'number': 12},
-               {'owner': 'o', 'repo': None, 'number': 12}]
+               {'owner': 'o', 'repo': None, 'number': 12}, {'owner': 'o', 'repo': 'r', 'number': 0},
+               {'owner': 'o', 'repo': 'r', 'number': -12}]
         for pr in [*bad, 'missing']:
             state = base_state()
             if pr == 'missing':
@@ -2016,6 +2142,23 @@ class DeltaBase(unittest.TestCase):
         self.assertEqual(self.delta_base(reviewed, env=env), 'WHOLE\n')
         self.assertEqual(self.git('-C', str(self.clone), 'rev-parse', 'refs/monet/pr-12'),
                          self.git('-C', str(self.work), 'rev-parse', 'HEAD'))
+
+    def test_delta_base_prints_the_recorded_head(self):
+        # A round that posted nothing records its head with set, and the next delta starts there.
+        self.do_clone()
+        quiet = self.commit('quiet round')
+        self.commit('more work')
+        self.push('refs/pull/12/head')
+        self.state_file.write_text(json.dumps(base_state(reviewed_head=self.base)), encoding='utf-8')
+        env = dict(self.env)
+        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': NOW})
+        run = [NODE, str(SCRIPT)]
+        proc = subprocess.run([*run, 'set', '--dir', str(self.dir), '--reviewed-head', quiet],
+                              capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual((proc.returncode, proc.stdout), (0, ''), proc.stderr)
+        proc = subprocess.run([*run, 'delta-base', '--dir', str(self.dir), '--clone', str(self.clone)],
+                              capture_output=True, text=True, env=env, timeout=30, check=False)
+        self.assertEqual((proc.returncode, proc.stdout), (0, quiet + '\n'), proc.stderr)
 
     def test_no_reviewed_head_gives_whole(self):
         self.do_clone()
