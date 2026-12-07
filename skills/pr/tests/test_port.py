@@ -70,9 +70,8 @@ class PrPort(unittest.TestCase):
     def test_step_11_reads_follow(self):
         step = self.step('Step 11: Follow the PR')
         self.assertIn('When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it.', step)
-        self.assertIn('Without Node 22, say that the PR cannot be followed, run '
-                      '`<pr> set --dir <dir> --status done --reason "no node"`, run '
-                      '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.', step)
+        self.assertIn('Without Node 22, say that the PR cannot be followed, and run '
+                      '`<pr> set --dir <dir> --status done --reason "no node"`.', step)
         self.assertIn('`<clone>`', step)
         self.assertIn('TaskStop', self.skill.frontmatter['allowed-tools'])
 
@@ -310,9 +309,44 @@ class PrPort(unittest.TestCase):
         # Resume decides on `<pr> status` alone, and never opens a state with init.
         self.assertNotIn('<pr> init', resume)
         order = ['<pr> status', '<pr> driver take', '--skill-dir', 'Arm the relay', '<dir>/handoff/',
-                 'reference/follow.md', '--once']
+                 '`head none`', 'reference/follow.md', '--once']
         places = [resume.index(word) for word in order]
         self.assertEqual(places, sorted(places))
+
+    def test_resume_runs_round_1_when_nothing_was_posted(self):
+        resume = self.step('Resume')
+        for needle in (
+            # The pinned sentence of the ruling.
+            'If `<pr> status` printed `head none`, no review is recorded as posted: run Steps 2 to 11 for '
+            'round 1, and do not follow the PR yet.',
+            'In that run, Step 3 does not run `init` and does not arm the relay again: the state exists, and '
+            'steps 1 and 3 above took the driver and armed the relay.',
+            'Take the review configuration and the flags from `config` and `mode` of `<dir>/state.json`, not '
+            'from this run.',
+            'Step 10 runs as written: when an earlier run sent this review, `<pr> post` adopts it rather than '
+            'send it again, so nothing posts twice, and under `--confirm` nothing posts before "post all".',
+            'If `<pr> status` printed a commit after `head`, the review was posted:',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        # Both branches of step 5 fit the bullet that sends a live state to the steps below.
+        self.assertIn('Otherwise the review is live. Resume it with the steps below. Never run Step 1, and run '
+                      'Steps 2 to 11 only when step 5 says so.', resume)
+        self.assertNotIn('run none of Steps 1 to 11', resume)
+        # Only the branch with a posted review reads follow.md and watches.
+        head_none = resume.index('`head none`')
+        posted = resume.index('printed a commit after `head`')
+        self.assertLess(head_none, posted)
+        self.assertLess(posted, resume.index('reference/follow.md'))
+        self.assertNotIn('--once', resume[head_none:posted])
+
+    def test_resume_follows_means_sent_to_follow_md(self):
+        # A session whose round 1 did not post does not follow the PR, so a second URL reaches round 1.
+        resume = self.step('Resume')
+        define = 'A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 below.'
+        self.assertIn(define, resume)
+        self.assertIn('If it already follows this PR, say so, and change nothing.', resume)
+        self.assertLess(resume.index(define), resume.index('If this session already follows another PR'))
 
     def test_resume_names_only_real_commands(self):
         source = (SKILL / 'scripts' / 'pr.mjs').read_text(encoding='utf-8')
@@ -347,12 +381,32 @@ class PrPort(unittest.TestCase):
                       '`state exists: <status>`, since Resume handles a live state.', step)
         self.assertNotIn('it renames an earlier state dir of this PR aside', step)
 
-    def test_step_11_disarms_when_nothing_is_followed(self):
-        step = self.step('Step 11: Follow the PR')
-        self.assertIn('When Step 10 posted nothing, there is nothing to follow: run '
-                      '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.', step)
-        self.assertIn('`<pr> set --dir <dir> --status done --reason "no node"`, run '
-                      '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.', step)
+    def paragraphs(self, heading):
+        raw = self.skill.body.split(f'## {heading}\n', 1)[1].split('\n## ', 1)[0]
+        return [' '.join(p.split()) for p in raw.split('\n\n') if p.strip()]
+
+    def test_step_11_posted_nothing_keeps_the_relay(self):
+        # The state is still live, and Step 10 can still post later in this session.
+        paras = self.paragraphs('Step 11: Follow the PR')
+        self.assertEqual(paras[0], 'When Step 10 posted nothing, there is nothing to follow.')
+        self.assertNotIn('disarm', paras[0])
+
+    def test_step_11_disarms_without_node_22(self):
+        # The stop sets the status done, so it is an end: the disarm runs whether or not set failed.
+        node = [p for p in self.paragraphs('Step 11: Follow the PR') if 'Without Node 22' in p]
+        self.assertEqual(len(node), 1)
+        node = node[0]
+        for needle in (
+            'Without Node 22, say that the PR cannot be followed, and run '
+            '`<pr> set --dir <dir> --status done --reason "no node"`.',
+            'If that `set` command fails, tell the owner its message.',
+            'In both cases, the session follows nothing: run '
+            '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, node)
+        self.assertNotIn('If that command fails too', node)
+        self.assertLess(node.index('`set` command fails'), node.index('disarm'))
 
     def test_names_no_other_skill_md(self):
         self.assertEqual(skillkit.skill_md_refs(self.text, 'pr'), [])

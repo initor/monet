@@ -72,19 +72,21 @@ Requires the `gh` CLI authenticated (`gh auth status`) and `node` on the PATH. I
 
 A review can outlive its session. This section runs before Step 1, and it decides between a fresh review and a saved one.
 
-If this session already follows another PR, refuse the new URL, and tell the user to start a new session for it. If it already follows this PR, say so, and change nothing.
+A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 below. If this session already follows another PR, refuse the new URL, and tell the user to start a new session for it. If it already follows this PR, say so, and change nothing.
 
 Get the PR URL and `<dir>` as Step 1 says (Step 1 asks for the URL when there is none). Then run `<pr> status --dir <dir>`, and decide on its output alone:
 
 - If `<pr> status` says that there is no state, or it prints `status done`, go to Step 1. No state is exit 2 with `no state at <file>`. For a `done` state, `init` in Step 3 moves the old state aside.
 - If it fails in any other way, the state cannot be read: tell the owner its message, and stop.
-- Otherwise the review is live. Resume it with the steps below, and run none of Steps 1 to 11.
+- Otherwise the review is live. Resume it with the steps below. Never run Step 1, and run Steps 2 to 11 only when step 5 says so.
 
 1. Run `<pr> driver take --dir <dir>`. Exit 0 means that this session drives now: the driver was free, or it was this session already. Exit 4 prints `driver <session> <name>`: another session drives. If the driver is another session that `claude agents --json` shows as running, stop, and tell the user its name. Otherwise that session no longer runs: run `<pr> driver take --dir <dir> --steal <session>`, with the id that exit 4 printed. If that exits 4 too, stop, and tell the user the line that it printed.
 2. Run `<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}"`, since a plugin update moves the skill dir.
 3. Arm the relay as Step 3 does.
 4. If `<dir>/handoff/` holds a file, read the newest one. It says what was done, what comes next, and which escalations are open.
-5. If a watch of this review still runs as a background command of this session, stop it with TaskStop. Then read `${CLAUDE_SKILL_DIR}/reference/follow.md`, and start at "When the watch exits" with one `<pr> watch --dir <dir> --once`, run in the foreground. When the handoff lists event lines under Next, they and the lines of that exit make one exit, and a `PENDING` line among them counts for nothing. In that file, `<clone>` is the path that Step 3 sets as `CLONE_DIR`.
+5. Decide on the `head` line of the `<pr> status` output.
+   - If `<pr> status` printed `head none`, no review is recorded as posted: run Steps 2 to 11 for round 1, and do not follow the PR yet. In that run, Step 3 does not run `init` and does not arm the relay again: the state exists, and steps 1 and 3 above took the driver and armed the relay. Take the review configuration and the flags from `config` and `mode` of `<dir>/state.json`, not from this run. Step 10 runs as written: when an earlier run sent this review, `<pr> post` adopts it rather than send it again, so nothing posts twice, and under `--confirm` nothing posts before "post all". When Step 10 posted, Step 11 starts the follow.
+   - If `<pr> status` printed a commit after `head`, the review was posted: follow the PR. If a watch of this review still runs as a background command of this session, stop it with TaskStop. Then read `${CLAUDE_SKILL_DIR}/reference/follow.md`, and start at "When the watch exits" with one `<pr> watch --dir <dir> --once`, run in the foreground. When the handoff lists event lines under Next, they and the lines of that exit make one exit, and a `PENDING` line among them counts for nothing. In that file, `<clone>` is the path that Step 3 sets as `CLONE_DIR`.
 
 The flags of the first run stay in force. Flags given with this URL now change nothing, so say so when they differ.
 
@@ -295,9 +297,9 @@ Last, tell the owner in one line, with the review link.
 
 ## Step 11: Follow the PR
 
-When Step 10 posted nothing, there is nothing to follow: run `node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.
+When Step 10 posted nothing, there is nothing to follow.
 
-The watch needs Node 22, so check it first, with `node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'`. Without Node 22, say that the PR cannot be followed, run `<pr> set --dir <dir> --status done --reason "no node"`, run `node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop. If that command fails too, tell the owner its message, and stop.
+The watch needs Node 22, so check it first, with `node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'`. Without Node 22, say that the PR cannot be followed, and run `<pr> set --dir <dir> --status done --reason "no node"`. If that `set` command fails, tell the owner its message. In both cases, the session follows nothing: run `node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.
 
 When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it. It watches the PR in the background, runs a later round when the author pushes or replies, and approves when nothing holds approval. In that file, `<clone>` is the path of the keyed temp clone of Step 3 (the path that Step 3 sets as `CLONE_DIR`).
 
