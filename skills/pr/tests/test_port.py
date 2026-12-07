@@ -59,7 +59,60 @@ class PrPort(unittest.TestCase):
             'Step 8: Choose the event and build the payload',
             'Step 9: Report',
             'Step 10: Post',
+            'Step 11: Follow the PR',
         ])
+
+    def test_description_names_the_follow(self):
+        desc = self.skill.frontmatter['description']
+        self.assertIn('else posts one COMMENT review, then follows the PR and approves when it is ready.', desc)
+        self.assertEqual(len(desc), 460)
+
+    def test_step_11_reads_follow(self):
+        step = self.step('Step 11: Follow the PR')
+        self.assertIn('When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it.', step)
+        self.assertIn('Without Node 22, say that the PR cannot be followed, run '
+                      '`<pr> set --dir <dir> --status done --reason "no node"`, and stop.', step)
+        self.assertIn('`<clone>`', step)
+        self.assertIn('TaskStop', self.skill.frontmatter['allowed-tools'])
+
+    def test_held_points_are_kept(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('Each time the payload is built, write each blocker or suggestion that is dropped as a repeat, '
+                      'and each blocker that stays unverified, to `<dir>/held.json` with `python3` and '
+                      '`json.dumps`.', step)
+        self.assertIn('A nit is never written to the file.', step)
+        for needle in (
+            'A held point and an entry are the same point when they have the same `kind`, `path`, `line`, and '
+            '`where` (the link of the thread that holds a repeat; empty for an unverified blocker).',
+            'A write to `<dir>/held.json` never replaces the file: it adds each held point that is not the same '
+            'point as an entry, whatever the status of the entries. A different point on the same path and line '
+            'gets its own entry.',
+            'The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with '
+            'that point in the payload (Step 10); until then the entry stays as it is.',
+            'A comment of another point on the same path and line removes nothing. Every other entry stays as it is.',
+            'Only the thread pass of a later round changes the status of an entry (Step 11).',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, step)
+        for gone in ('It removes the entry of a point that this build posts as a comment',
+                     'that has no entry yet with the same path and line',
+                     'Only a later round changes the status',
+                     'until then it stays `open`'):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, step)
+        self.assertNotIn('replaces the entries of round', step)
+        self.assertNotIn('is not added a second time', step)
+        self.assertIn('"round": 1', step)
+        self.assertNotIn('With no such point, write an empty list.', step)
+
+    def test_step_11_checks_node_first(self):
+        step = self.step('Step 11: Follow the PR')
+        self.assertLess(step.index('Node 22'), step.index('reference/follow.md'))
+
+    def test_sampled_note_in_every_body(self):
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('For a sampled diff, this body also says that the PR is too large to read whole, and it '
+                      'suggests a split.', step)
 
     def test_script_and_dir_are_named_in_arguments(self):
         args = self.step('Arguments')
@@ -67,7 +120,7 @@ class PrPort(unittest.TestCase):
         self.assertIn('`<dir>` is the output of `<pr> dir --url <pr-url> --data-dir ${user_config.data_dir}`.', args)
 
     def test_voice_loaded_by_skill_tool(self):
-        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill'])
+        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill', 'TaskStop'])
         voice = section(self.skill.body, 'Voice')
         self.assertIn('Before drafting in Step 6, load `monet:voice` with the Skill tool, '
                       'with `--no-ste` in the Skill args', voice)
@@ -166,6 +219,7 @@ class PrPort(unittest.TestCase):
         self.assertIn('the skill always works in a temp clone', block)
         self.assertNotIn('Checks out the PR locally', block)
         self.assertNotIn('clones the PR when needed', block)
+        self.assertIn('After the post, it follows the PR', block)
 
     def test_body_rule(self):
         step = self.step('Step 8: Choose the event and build the payload')
@@ -196,6 +250,9 @@ class PrPort(unittest.TestCase):
         # The head moved: the new commits go through Steps 7 to 9 again, and --confirm asks again.
         self.assertIn('then run Steps 7 to 9 again on the result. Under `--confirm`, post only after a new '
                       '"post all".', step)
+        # Round 1 removes the held entries of posted points only on exit 0, in both modes.
+        self.assertIn('On exit 0, remove from `<dir>/held.json` the entries of the points that the payload posted, '
+                      'by the rule of Step 8.', step)
 
     def test_constraints(self):
         body = self.step('Constraints')

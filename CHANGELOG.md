@@ -6,6 +6,7 @@ This file lists the notable changes to monet in each release. The format follows
 
 ### Added
 
+- `/monet:pr` follows the PR after its review. When the author replies or pushes, it checks each of its threads and the new commits, and it approves when nothing holds approval. It pushes back once per thread at most, and then it gives the thread to the user. The watch ends when the PR is merged or closed, or 7 days after the last event. It needs Node 22.
 - The relay hook takes a per-session config. `hooks/relay-ctl.mjs arm --procedure <file>` arms the relay for one session in any folder, with no `.claude/handoff-relay.json`.
 - The handoff relay hook warns once when Claude Code compacts a session by itself below the relay threshold. The warning gives the numbers, names `.claude/handoff-relay.json`, and suggests a `window_tokens` value. Before, a `window_tokens` larger than the point where Claude Code compacts kept the relay silent, with no sign.
 
