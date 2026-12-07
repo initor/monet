@@ -351,8 +351,6 @@ function cmdStatus(flags) {
   ].join('\n');
 }
 
-// cmdSet applies every given flag, or none of them when one is bad. A new
-// status replaces the reason, so that a stale reason never stays.
 // driverLine is `driver <session> <name>`, `driver <session>` when the name
 // is empty, or `driver none`.
 function driverLine(driver) {
@@ -360,6 +358,8 @@ function driverLine(driver) {
   return `driver ${driver.session}${driver.name ? ` ${driver.name}` : ''}`;
 }
 
+// cmdSet applies every given flag, or none of them when one is bad. A new
+// status replaces the reason, so that a stale reason never stays.
 function cmdSet(flags) {
   need(flags, 'dir');
   if (flags.status === undefined && flags.reason !== undefined) throw usageError('--reason needs --status');
