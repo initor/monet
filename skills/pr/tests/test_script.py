@@ -852,6 +852,24 @@ class PostCommand(unittest.TestCase):
                 self.write_held(text)
                 self.assertEqual(self.ready(), 'hold: held.json unreadable\n')
 
+    def test_ready_holds_on_a_dangling_held_link(self):
+        (self.dir / 'held.json').symlink_to(self.tmp / 'missing.json')
+        self.assertEqual(self.ready(), 'hold: held.json unreadable\n')
+        self.payload(event='APPROVE', comments=(NIT,), severities=('nit',))
+        before = self.state()
+        self.assert_refused(self.post(code=7), before, 'approval held by held.json unreadable')
+
+    def test_ready_holds_an_entry_of_an_unknown_status(self):
+        # Only `fixed` and `accepted` free an entry.
+        self.write_held([self.held('Open'), self.held('done', path='b.go', line=2)])
+        self.assertEqual(self.ready(), 'hold: held repeat a.go:7; held repeat b.go:2\n')
+
+    def test_ready_prints_a_held_entry_on_one_line(self):
+        self.write_held([self.held('open', path='a\nready', line='7\r\x7f')])
+        out = self.ready()
+        self.assertEqual(out, 'hold: held repeat a?ready:7??\n')
+        self.assertNotIn('ready', out.splitlines())
+
     def test_post_refuses_an_approve_with_an_open_held_entry(self):
         self.write_held([self.held('open')])
         self.payload(event='APPROVE', comments=(NIT,), severities=('nit',))

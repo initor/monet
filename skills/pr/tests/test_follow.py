@@ -147,6 +147,8 @@ class Follow(unittest.TestCase):
         self.assertIn('After "post all", when `<pr> post` exits 0, remove from `<dir>/held.json` the entries of the '
                       'points that the payload posted, by the remove rule of step 4 of A later round.', body)
         self.assertIn('On exit 4, 5, or 7 after "post all", Reach the owner.', body)
+        self.assertIn('When a round ends with nothing to post and no draft waits for "post all", record its head '
+                      'with `<pr> set --dir <dir> --reviewed-head <head>`.', body)
 
     def test_reach_the_owner(self):
         body = self.section('Reach the owner')

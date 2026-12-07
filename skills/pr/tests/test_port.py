@@ -91,6 +91,8 @@ class PrPort(unittest.TestCase):
             'that point in the payload (Step 10); until then the entry stays as it is.',
             'A comment of another point on the same path and line removes nothing. Every other entry stays as it is.',
             'Only the thread pass of a later round changes the status of an entry (Step 11).',
+            'The script reads it too: `<pr> ready` and `<pr> post` count each entry that is not `fixed` or '
+            '`accepted` as a reason that holds approval.',
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, step)

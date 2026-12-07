@@ -430,22 +430,24 @@ function viewPr(state) {
   return view;
 }
 
-// heldReasons lists one reason per open entry of <dir>/held.json, in file
-// order. The skill writes that file; the script only reads it. No file is no
-// reason. A file that is not a JSON list is one reason, and an entry that is
-// not an object, or has no string status, counts as open. A kind, path, or
-// line that is not a string or a number prints as `?`.
+// heldReasons lists one reason per entry of <dir>/held.json that holds, in
+// file order. The skill writes that file; the script only reads it. No file
+// (lstat fails with ENOENT) is no reason; anything else there that is not a
+// JSON list, a dangling link too, is one reason. An entry holds unless it is
+// an object whose status is `fixed` or `accepted`. A kind, path, or line that
+// is not a string or a number prints as `?`, and so does each control
+// character in it, so that a reason stays one line.
 function heldReasons(dir) {
   const file = path.join(path.resolve(dir), 'held.json');
-  if (!fs.existsSync(file)) return [];
+  try { fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') return []; }
   let entries;
   try { entries = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { entries = null; }
   if (!Array.isArray(entries)) return ['held.json unreadable'];
-  const show = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v) : '?');
+  const show = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v).replace(/[\x00-\x1f\x7f]/g, '?') : '?');
   const reasons = [];
   entries.forEach((e, i) => {
     if (!e || typeof e !== 'object' || Array.isArray(e)) reasons.push(`held entry ${i + 1} unreadable`);
-    else if (typeof e.status !== 'string' || e.status === 'open') {
+    else if (!['fixed', 'accepted'].includes(e.status)) {
       reasons.push(`held ${show(e.kind)} ${show(e.path)}:${show(e.line)}`);
     }
   });
