@@ -135,6 +135,20 @@ class Relay(unittest.TestCase):
         self.assertIn("the owner's words", body)
         self.assertIn('Show the owner each message that the live session sends here.', body)
 
+    def test_a_failed_relay_reaches_the_owner(self):
+        raw = raw_section(self.text, 'If the relay fails')
+        step = ' '.join(re.search(r'(?ms)^5\. (.*)', raw).group(1).split())
+        self.assertIn('Reach the owner as "Reach the owner" of `follow.md` says, with the reason `relay failed`, and '
+                      'say what failed. `follow.md` is in `<skill_dir>/reference/`.', step)
+        self.assertNotIn('Tell the owner what failed.', step)
+        self.assertIn('Do not try a relay again in this session.', step)
+
+    def test_no_live_session_names_the_next_step(self):
+        body = self.section('After the handoff')
+        self.assertIn('When `claude agents --json` shows no live session that runs, tell the owner, and tell the '
+                      'owner to run `/monet:pr <url>` in a new session, where `<url>` is the `url` of `pr` in '
+                      '`<dir>/state.json`. Do nothing else.', body)
+
     def test_no_variable_in_a_reference_file(self):
         self.assertNotIn('${', self.text)
 

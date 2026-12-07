@@ -90,7 +90,8 @@ class PrPort(unittest.TestCase):
             'The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with '
             'that point in the payload (Step 10); until then the entry stays as it is.',
             'A comment of another point on the same path and line removes nothing. Every other entry stays as it is.',
-            'Only the thread pass of a later round changes the status of an entry (Step 11).',
+            'Only the thread pass of a later round and a decision of the owner change the status of an entry '
+            '(Step 11).',
             'The script reads it too: `<pr> ready` and `<pr> post` count each entry that is not `fixed` or '
             '`accepted` as a reason that holds approval.',
         ):
@@ -486,6 +487,85 @@ class PrPort(unittest.TestCase):
                 self.assertIn(needle, node)
         self.assertNotIn('If that command fails too', node)
         self.assertLess(node.index('`set` command fails'), node.index('disarm'))
+
+    def test_step_3_names_the_clone_in_each_command(self):
+        raw = self.skill.body.split('## Step 3: Clone the PR and open the state\n', 1)[1].split('\n## ', 1)[0]
+        block = raw.split('```bash\n', 1)[1].split('```', 1)[0]
+        self.assertIn('CLONE_DIR="${TMPDIR:-/tmp}/monet-pr/<owner>/<repo>/<number>"', block)
+        self.assertEqual(block.splitlines()[-1], '(cd "$CLONE_DIR" && gh pr checkout <number> --force)')
+        self.assertNotRegex(block, r'(?m)^cd ')
+        step = self.step('Step 3: Clone the PR and open the state')
+        self.assertIn('The cwd of one Bash call does not carry to the next one here, so each later command names the '
+                      'clone (`git -C "$CLONE_DIR"`, or `cd "$CLONE_DIR" &&` in the same command, with `CLONE_DIR` '
+                      'set again in that command or written out as its path), and each `gh pr` command passes '
+                      '`--repo <owner>/<repo>`.', step)
+        self.assertNotIn('monet-pr-<owner>-<repo>-<number>', self.text)
+
+    def test_every_gh_pr_command_names_the_repo(self):
+        spans = re.findall(r'gh pr (?:view|diff)[^`\n]*', self.text)
+        self.assertGreaterEqual(len(spans), 3)
+        for span in spans:
+            with self.subTest(span=span):
+                self.assertIn('--repo owner/repo', span)
+        self.assertEqual(re.findall(r'gh pr checkout[^`\n)]*', self.text.split('## Step 3', 1)[1]),
+                         ['gh pr checkout', 'gh pr checkout <number> --force'])
+
+    def test_agents_get_the_path_of_the_clone(self):
+        self.assertIn('Give each sub-agent the path of the clone of Step 3, and tell it to read the code there, by '
+                      'that path.', self.step('Step 5: Spawn N parallel review sub-agents'))
+        self.assertIn('Give it the path of the clone of Step 3, so that it reads the code there.',
+                      self.step('Step 7: Check each blocker'))
+
+    def test_decisions_are_stored_and_read(self):
+        pointer = ('From here on, when the owner gives an instruction that steers this review, read the section '
+                   'Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md`, and store it as that section '
+                   'says before you act on it.')
+        for heading in ('Step 9: Report', 'Step 10: Post'):
+            with self.subTest(heading=heading):
+                self.assertIn(pointer, self.step(heading))
+        self.assertIn('Also read `decisions` of `<dir>/state.json`. When it holds an entry, read the section '
+                      'Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md`: a decision that forbids '
+                      'approval now holds it as a `hold:` does.',
+                      self.step('Step 8: Choose the event and build the payload'))
+        resume = self.step('Resume')
+        read = ('With or without a handoff, also read `decisions` of `<dir>/state.json`: each entry is a decision of the owner that stays in '
+                'force (section "Decisions of the owner" of `follow.md`).')
+        self.assertIn(read, resume)
+        self.assertLess(resume.index('`<dir>/handoff/`'), resume.index(read))
+        self.assertLess(resume.index(read), resume.index('`head none`'))
+
+    def test_round_1_reaches_the_owner(self):
+        step = self.step('Step 10: Post')
+        for needle in (
+            'For an unverified blocker (Step 7), for drafts that wait for "post all" under `--confirm` (Step 9), and '
+            'for a blocked post (exit 4, 5, or 7 of `<pr> post`, or a denied permission), read the section Reach the '
+            'owner of `${CLAUDE_SKILL_DIR}/reference/follow.md` and do what it says: the status and the reason, the '
+            'chat, and a push notification.',
+            '`<pr> post` clears the status and the reason on exit 0, so set the `waiting-owner` of an unverified '
+            'blocker after the post.',
+            'Under `--confirm`, the reason while the drafts wait is `drafts wait for post all`.',
+            'A blocked post wins over the other two: while it waits, its reason is `post blocked`.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, step)
+        self.assertIn('list it for the owner as unverified. Then reach the owner for it as Step 10 says.',
+                      self.step('Step 7: Check each blocker'))
+        self.assertIn('Under `--confirm`, the drafts now wait: reach the owner as Step 10 says.',
+                      self.step('Step 9: Report'))
+
+    def test_round_1_on_a_closed_pr_ends_the_review(self):
+        raw = self.skill.body.split('## Step 10: Post\n', 1)[1].split('\n## ', 1)[0]
+        row = re.search(r'(?m)^\| 6 \|(.*)$', raw).group(1)
+        self.assertIn('If the state is not `OPEN`, post nothing, run '
+                      '`<pr> set --dir <dir> --status done --reason merged` for `MERGED`, or the same with '
+                      '`--reason closed` for `CLOSED`, run `node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, tell the owner '
+                      'in one line, and stop: there is nothing to follow.', row)
+
+    def test_resume_shows_the_reason_of_a_live_driver(self):
+        resume = self.step('Resume')
+        self.assertIn('When that line gives no name, tell the user its id. Also show the user the `status` line that '
+                      '`<pr> status` printed, which holds the reason, and say that an answer goes to that session.',
+                      resume)
 
     def test_names_no_other_skill_md(self):
         self.assertEqual(skillkit.skill_md_refs(self.text, 'pr'), [])
