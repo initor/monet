@@ -38,10 +38,10 @@ class StateCommands(unittest.TestCase):
         self.state_file = self.dir / 'state.json'
         self.gh_env = fakegh.install(self.tmp, GH_ROUTES)
 
-    def run_pr(self, *args, code=0, now=NOW, drop=()):
+    def run_pr(self, *args, code=0, now=NOW, drop=(), sid='sess-1'):
         env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CODE_SESSION_ID', 'MONET_PR_NOW')}
         env.update(self.gh_env)
-        env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': now})
+        env.update({'CLAUDE_CODE_SESSION_ID': sid, 'MONET_PR_NOW': now})
         for name in drop:
             env.pop(name, None)
         proc = subprocess.run([NODE, str(SCRIPT), *args], capture_output=True, text=True, env=env,
@@ -250,6 +250,45 @@ class StateCommands(unittest.TestCase):
                 with self.subTest(value=value, extra=extra):
                     self.run_pr('set', '--dir', str(self.dir), '--reviewed-head', value, *extra, code=2)
                     self.assertEqual(self.state_file.read_bytes(), before)
+
+    def test_set_origin(self):
+        # A resume by the owner's command moves origin_session to this session, and changes nothing else.
+        self.init()
+        before = self.state()
+        self.assertEqual(before['origin_session'], 'sess-1')
+        proc = self.run_pr('set', '--dir', str(self.dir), '--origin', sid='sess-9')
+        self.assertEqual(proc.stdout, '')
+        before['origin_session'] = 'sess-9'
+        self.assertEqual(self.state(), before)
+        # Beside another flag in one call, both are written. The driver does not move.
+        self.run_pr('set', '--dir', str(self.dir), '--skill-dir', '/new', '--origin', sid='sess-7')
+        state = self.state()
+        self.assertEqual((state['origin_session'], state['skill_dir']), ('sess-7', '/new'))
+        self.assertEqual(state['driver']['session'], 'sess-1')
+        # --origin is a switch: it takes no value.
+        self.run_pr('set', '--dir', str(self.dir), '--origin', 'sess-5', code=2)
+        self.assertEqual(self.state()['origin_session'], 'sess-7')
+
+    def test_set_origin_needs_a_session(self):
+        self.init()
+        before = self.state_file.read_bytes()
+        for extra in ([], ['--sampled', 'true'], ['--skill-dir', '/new']):
+            with self.subTest(extra=extra):
+                self.run_pr('set', '--dir', str(self.dir), *extra, '--origin', code=2,
+                            drop=('CLAUDE_CODE_SESSION_ID',))
+                self.assertEqual(self.state_file.read_bytes(), before)
+
+    def test_set_origin_with_a_bad_flag_writes_nothing(self):
+        self.init()
+        before = self.state_file.read_bytes()
+        for bad in (['--status', 'bogus'], ['--sampled', 'yes'], ['--reviewed-head', 'abc'], ['--reason', 'x']):
+            with self.subTest(bad=bad):
+                self.run_pr('set', '--dir', str(self.dir), '--origin', *bad, code=2, sid='sess-9')
+                self.assertEqual(self.state_file.read_bytes(), before)
+
+    def test_usage_names_set_origin(self):
+        proc = self.run_pr(code=2)
+        self.assertIn('[--reviewed-head <sha>] [--origin]', proc.stdout + proc.stderr)
 
     def test_thread_set_and_seen(self):
         self.with_threads()

@@ -111,6 +111,23 @@ class Relay(unittest.TestCase):
                 self.assertIn(needle, body)
         self.assertLess(body.index('<pr> driver take'), body.index('claude stop <id>'))
 
+    def test_relay_fails_starts_a_watch_only_when_one_was_stopped(self):
+        body = self.section('If the relay fails')
+        for needle in (
+            'If step 2 of "Hand off" stopped a watch, start the watch again: run `<pr> watch --dir <dir>`',
+            'If it stopped none, start no watch, and go on from where the review stood: drafts that wait for '
+            '"post all", or a blocked post.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, body)
+        self.assertNotIn('4. Start the watch again', raw_section(self.text, 'If the relay fails'))
+
+    def test_intro_hands_nothing_off_when_a_check_fails(self):
+        intro = self.intro()
+        failed = 'If `<pr> status` or `<pr> driver show` fails, tell the owner its message, and hand nothing off.'
+        self.assertIn(failed, intro)
+        self.assertLess(intro.index('`<pr> driver show --dir <dir>`'), intro.index(failed))
+
     def test_after_the_handoff(self):
         body = self.section('After the handoff')
         self.assertIn('Act on no event', body)

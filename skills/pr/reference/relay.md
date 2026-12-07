@@ -4,7 +4,7 @@ Read this file when the handoff relay hook says that this session's context is a
 
 The relay moves this review to a new background session. That session invokes `monet:pr` with the same URL, takes the driver, and resumes the review from the state. The owner pastes no prompt.
 
-Check two things before you hand off. If `<pr> status --dir <dir>` prints `status done`, the review has ended: run `node <plugin_root>/hooks/relay-ctl.mjs disarm`, tell the owner that the context is high, and hand nothing off. Then run `<pr> driver show --dir <dir>`. It prints `driver <session> <name>`, or `driver none`. The id of this session is the output of `echo "$CLAUDE_CODE_SESSION_ID"`. If `<pr> driver show` does not name this session, follow "After the handoff" only. Otherwise follow "Hand off". A reminder notice that comes while this session is in these steps changes nothing: go on from where you are.
+Check two things before you hand off. If `<pr> status --dir <dir>` prints `status done`, the review has ended: run `node <plugin_root>/hooks/relay-ctl.mjs disarm`, tell the owner that the context is high, and hand nothing off. Then run `<pr> driver show --dir <dir>`. It prints `driver <session> <name>`, or `driver none`. The id of this session is the output of `echo "$CLAUDE_CODE_SESSION_ID"`. If `<pr> driver show` does not name this session, follow "After the handoff" only. Otherwise follow "Hand off". If `<pr> status` or `<pr> driver show` fails, tell the owner its message, and hand nothing off. A reminder notice that comes while this session is in these steps changes nothing: go on from where you are.
 
 ## Hand off
 
@@ -24,7 +24,7 @@ Do these in order:
 1. Take the driver back with `<pr> driver take --dir <dir>`. Exit 4 means that the new session has it: go on as a success, with step 8 of "Hand off", and skip the steps below.
 2. If a session started in step 5 of "Hand off", run `claude stop <id>` with its id, so that no stray session drives the review.
 3. Run `node <plugin_root>/hooks/relay-ctl.mjs mute`.
-4. Start the watch again: run `<pr> watch --dir <dir>` as a background command, as "Start the watch" of `follow.md` says, and keep following the PR.
+4. If step 2 of "Hand off" stopped a watch, start the watch again: run `<pr> watch --dir <dir>` as a background command, as "Start the watch" of `follow.md` says, and keep following the PR. If it stopped none, start no watch, and go on from where the review stood: drafts that wait for "post all", or a blocked post.
 5. Tell the owner what failed. Do not try a relay again in this session.
 
 ## After the handoff

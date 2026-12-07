@@ -330,9 +330,10 @@ class PrPort(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, resume)
         # Both branches of step 5 fit the bullet that sends a live state to the steps below.
-        self.assertIn('Otherwise the review is live. Resume it with the steps below. Never run Step 1, and run '
-                      'Steps 2 to 11 only when step 5 says so.', resume)
+        self.assertIn('Otherwise the review is live. Resume it with the steps below. Start no fresh review from here, '
+                      'and run Steps 2 to 11 only when step 5 says so.', resume)
         self.assertNotIn('run none of Steps 1 to 11', resume)
+        self.assertNotIn('Never run Step 1', resume)
         # Only the branch with a posted review reads follow.md and watches.
         head_none = resume.index('`head none`')
         posted = resume.index('printed a commit after `head`')
@@ -343,10 +344,88 @@ class PrPort(unittest.TestCase):
     def test_resume_follows_means_sent_to_follow_md(self):
         # A session whose round 1 did not post does not follow the PR, so a second URL reaches round 1.
         resume = self.step('Resume')
-        define = 'A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 below.'
+        define = ('A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 '
+                  'below, until The end of `follow.md` ends the review.')
         self.assertIn(define, resume)
         self.assertIn('If it already follows this PR, say so, and change nothing.', resume)
         self.assertLess(resume.index(define), resume.index('If this session already follows another PR'))
+
+    def test_resume_refuses_a_second_review(self):
+        # One review per session: the refusal rests on the review that the session holds, not only on follows.
+        resume = self.step('Resume')
+        hold = ('A session holds a review when it started or resumed that review in this session (Step 3, or '
+                'step 1 below), until `<pr> status` of that review prints `status done`.')
+        refuse = ('If this session holds a review of another PR, refuse the new URL in the same way, also when '
+                  'round 1 of that review did not post, and also when this session handed it off and only '
+                  'carries messages ("After the handoff" of `relay.md`).')
+        same = 'If it already follows this PR, say so, and change nothing.'
+        for needle in (hold, refuse, same):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        self.assertLess(resume.index(hold), resume.index(refuse))
+        self.assertLess(resume.index(refuse), resume.index(same))
+
+    def test_resume_borrows_the_rules_of_step_1(self):
+        resume = self.step('Resume')
+        self.assertIn('Parse the PR URL and compute `<dir>` by the rules of Step 1, and ask for the URL as Step 1 '
+                      'does when there is none. This does not start a fresh review.', resume)
+        self.assertNotIn('as Step 1 says', resume)
+
+    def test_resume_names_a_driver_with_no_name(self):
+        resume = self.step('Resume')
+        pinned = 'shows as running, stop, and tell the user its name.'
+        self.assertIn(pinned + ' When that line gives no name, tell the user its id.', resume)
+
+    def test_resume_moves_the_origin_to_the_owner(self):
+        resume = self.step('Resume')
+        for needle in (
+            'In a session that the relay did not start (the owner gave the URL here), run '
+            '`<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}" --origin` instead, so that a later session '
+            'that the relay starts reaches the owner here.',
+            'A session that the relay started does not pass `--origin`, so `origin_session` stays the session of '
+            'the owner.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        self.assertLess(resume.index('--origin'), resume.index('Arm the relay'))
+
+    def test_resume_round_1_reaches_the_owner_after_a_relay(self):
+        resume = self.step('Resume')
+        send = ('In a session that the relay started, also send the report of Step 9, with every draft, and each '
+                'message of Step 10 to the owner (the wait for "post all", a blocked post, and the line with the '
+                'review link) with SendMessage to the session in `origin_session` of the state.')
+        back = 'The owner\'s "post all" then comes back through that session, as "After the handoff" of `relay.md` says.'
+        for needle in (send, back):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        # It belongs to the branch with nothing posted.
+        self.assertLess(resume.index('`head none`'), resume.index(send))
+        self.assertLess(resume.index(back), resume.index('printed a commit after `head`'))
+
+    def test_resume_catches_up_once(self):
+        resume = self.step('Resume')
+        catch_up = ('Otherwise, run "A later round" once as the catch-up, whatever the lines of that exit are, also '
+                    'for `PENDING` and for an exit with no line.')
+        for needle in (
+            'start at "When the watch exits" with one `<pr> watch --dir <dir> --once`',
+            'If `MERGED`, `CLOSED`, or `DEADLINE` is among them, it wins: go to The end.',
+            'A non-zero exit is handled as "When the watch exits" says.',
+            catch_up,
+            'For this exit, the catch-up takes the place of the table of "When the watch exits".',
+            'Step 8 of "A later round" starts the watch.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        self.assertNotIn('counts for nothing', resume)
+        order = ['--once', 'it wins: go to The end', 'A non-zero exit', catch_up, 'Step 8 of "A later round"']
+        places = [resume.index(word) for word in order]
+        self.assertEqual(places, sorted(places))
+
+    def test_relay_ctl_verbs_are_real(self):
+        from test_relay import relay_ctl_verbs
+        used = set(re.findall(r'relay-ctl\.mjs"? ([a-z]+)', self.text))
+        self.assertEqual(used, {'arm', 'disarm'})
+        self.assertEqual(used - relay_ctl_verbs(), set())
 
     def test_resume_names_only_real_commands(self):
         source = (SKILL / 'scripts' / 'pr.mjs').read_text(encoding='utf-8')

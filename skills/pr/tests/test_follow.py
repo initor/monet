@@ -228,6 +228,12 @@ class Follow(unittest.TestCase):
         self.assertIn('For a `REPLY` line on a nit thread, or on a `fixed` or `accepted` thread, read the reply, and '
                       'answer a direct question from the author as step 7 says.', body)
 
+    def test_relay_ctl_verbs_are_real(self):
+        from test_relay import relay_ctl_verbs
+        used = set(re.findall(r'relay-ctl\.mjs ([a-z]+)', self.text))
+        self.assertEqual(used, {'disarm'})
+        self.assertEqual(used - relay_ctl_verbs(), set())
+
     def test_no_variable_in_a_reference_file(self):
         self.assertNotIn('${', self.text)
 
