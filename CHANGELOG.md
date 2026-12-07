@@ -9,13 +9,14 @@ This file lists the notable changes to monet in each release. The format follows
 - `/monet:pr` follows the PR after its review. When the author replies or pushes, it checks each of its threads and the new commits, and it approves when nothing holds approval. It pushes back once per thread at most, and then it gives the thread to the user. The watch ends when the PR is merged or closed, or 7 days after the last event. It needs Node 22.
 - A `/monet:pr` review outlives its session. `/monet:pr <url>` in a new session resumes the saved review, and the relay hook is armed for each review session, so a full context hands the review to a new background session.
 - The relay hook takes a per-session config. `hooks/relay-ctl.mjs arm --procedure <file>` arms the relay for one session in any folder, with no `.claude/handoff-relay.json`.
-- The handoff relay hook warns once when Claude Code compacts a session by itself below the relay threshold. The warning gives the numbers, names `.claude/handoff-relay.json`, and suggests a `window_tokens` value. Before, a `window_tokens` larger than the point where Claude Code compacts kept the relay silent, with no sign.
+- The handoff relay hook warns once when Claude Code compacts a session by itself below the relay threshold. The warning gives the numbers, names the config file that is in force (`.claude/handoff-relay.json`, or the session config of a review session), and suggests a `window_tokens` value. Before, a `window_tokens` larger than the point where Claude Code compacts kept the relay silent, with no sign.
 
 ### Changed
 
 - `/monet:pr` makes the HTML report only with `--html`. It no longer asks for the domain or the agent count: it derives the domain from the diff and uses 3 agents.
 - `/monet:pr` posts its review with no confirmation. It approves, with a short encouraging line, when the review finds nothing or only nits, and it posts one `COMMENT` review otherwise. `--confirm` brings back the wait for "post all". It never approves a diff that it sampled, a draft, or the user's own PR. A second agent checks each blocker before the post.
 - `/monet:pr` always works in a temp clone, and it keeps its state under `<data dir>/pr/`.
+- A session holds one `/monet:pr` review. A second PR URL in that session is refused until the first review is done: start a new session for it.
 
 ### Fixed
 

@@ -68,6 +68,15 @@ class Changelog(unittest.TestCase):
         self.assertRegex(entry.group(1), r"(?m)^### Fixed$")
         self.assertIn("`monet-source charter seal`", entry.group(1))
 
+    def test_unreleased_names_the_pr_review_limits(self):
+        text = read(CHANGELOG)
+        entry = text.split("\n## [Unreleased]\n", 1)[1].split("\n## [", 1)[0]
+        flat = " ".join(entry.split())
+        self.assertIn("A session holds one `/monet:pr` review. A second PR URL in that session is refused until "
+                      "the first review is done: start a new session for it.", flat)
+        self.assertIn("names the config file that is in force (`.claude/handoff-relay.json`, or the session "
+                      "config of a review session)", flat)
+
     def test_prose_has_no_em_dash_or_semicolon(self):
         prose_is_clean(self, CHANGELOG)
 

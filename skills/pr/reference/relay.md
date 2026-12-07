@@ -25,7 +25,7 @@ Do these in order:
 2. If a session started in step 5 of "Hand off", run `claude stop <id>` with its id, so that no stray session drives the review.
 3. Run `node <plugin_root>/hooks/relay-ctl.mjs mute`.
 4. If step 2 of "Hand off" stopped a watch, start the watch again: run `<pr> watch --dir <dir>` as a background command, as "Start the watch" of `follow.md` says, and keep following the PR. If it stopped none, start no watch, and go on from where the review stood: drafts that wait for "post all", or a blocked post.
-5. Tell the owner what failed. Do not try a relay again in this session.
+5. Reach the owner as "Reach the owner" of `follow.md` says, with the reason `relay failed`, and say what failed. `follow.md` is in `<skill_dir>/reference/`. Do not try a relay again in this session.
 
 ## After the handoff
 
@@ -34,4 +34,4 @@ From now on, this session only carries messages between the owner and the live s
 - Act on no event: not a watch exit, not a relay notice, and not a hand-back. Start no watch, and post nothing.
 - When the owner writes to this session, send the owner's words, word for word, to the live session with SendMessage.
 - Show the owner each message that the live session sends here.
-- When `claude agents --json` shows no live session that runs, tell the owner, and do nothing else.
+- When `claude agents --json` shows no live session that runs, tell the owner, and tell the owner to run `/monet:pr <url>` in a new session, where `<url>` is the `url` of `pr` in `<dir>/state.json`. Do nothing else.

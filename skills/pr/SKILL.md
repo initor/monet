@@ -1,6 +1,6 @@
 ---
 name: pr
-description: 'Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge. Posts the review with no confirmation: approves when nothing is open, else posts one COMMENT review, then follows the PR and approves when it is ready. With --confirm, it posts only after the user says "post all". For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run''s wave PRs, use gang instead.'
+description: 'Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge: it posts the review with no confirmation and can approve. It approves when nothing is open, else posts one COMMENT review, then follows the PR and approves when it is ready. With --confirm, it posts only after the user says "post all". For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run''s wave PRs, use gang instead.'
 argument-hint: "<pr-url> [--html] [--confirm] [--domain <expertise>] [--agents <N>] [--model <model>]"
 allowed-tools:
   - Read
@@ -80,10 +80,10 @@ Parse the PR URL and compute `<dir>` by the rules of Step 1, and ask for the URL
 - If it fails in any other way, the state cannot be read: tell the owner its message, and stop.
 - Otherwise the review is live. Resume it with the steps below. Start no fresh review from here, and run Steps 2 to 11 only when step 5 says so.
 
-1. Run `<pr> driver take --dir <dir>`. Exit 0 means that this session drives now: the driver was free, or it was this session already. Exit 4 prints `driver <session> <name>`: another session drives. If the driver is another session that `claude agents --json` shows as running, stop, and tell the user its name. When that line gives no name, tell the user its id. Otherwise that session no longer runs: run `<pr> driver take --dir <dir> --steal <session>`, with the id that exit 4 printed. If that exits 4 too, stop, and tell the user the line that it printed.
+1. Run `<pr> driver take --dir <dir>`. Exit 0 means that this session drives now: the driver was free, or it was this session already. Exit 4 prints `driver <session> <name>`: another session drives. If the driver is another session that `claude agents --json` shows as running, stop, and tell the user its name. When that line gives no name, tell the user its id. Also show the user the `status` line that `<pr> status` printed, which holds the reason, and say that an answer goes to that session. Otherwise that session no longer runs: run `<pr> driver take --dir <dir> --steal <session>`, with the id that exit 4 printed. If that exits 4 too, stop, and tell the user the line that it printed.
 2. Run `<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}"`, since a plugin update moves the skill dir. In a session that the relay did not start (the owner gave the URL here), run `<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}" --origin` instead, so that a later session that the relay starts reaches the owner here. A session that the relay started does not pass `--origin`, so `origin_session` stays the session of the owner.
 3. Arm the relay as Step 3 does.
-4. If `<dir>/handoff/` holds a file, read the newest one. It says what was done, what comes next, and which escalations are open.
+4. If `<dir>/handoff/` holds a file, read the newest one. It says what was done, what comes next, and which escalations are open. With or without a handoff, also read `decisions` of `<dir>/state.json`: each entry is a decision of the owner that stays in force (section "Decisions of the owner" of `follow.md`).
 5. Decide on the `head` line of the `<pr> status` output.
    - If `<pr> status` printed `head none`, no review is recorded as posted: run Steps 2 to 11 for round 1, and do not follow the PR yet. In that run, Step 3 does not run `init` and does not arm the relay again: the state exists, and steps 1 and 3 above took the driver and armed the relay. Take the review configuration and the flags from `config` and `mode` of `<dir>/state.json`, not from this run. Step 10 runs as written: when an earlier run sent this review, `<pr> post` adopts it rather than send it again, so nothing posts twice, and under `--confirm` nothing posts before "post all". In a session that the relay started, also send the report of Step 9, with every draft, and each message of Step 10 to the owner (the wait for "post all", a blocked post, and the line with the review link) with SendMessage to the session in `origin_session` of the state. The owner's "post all" then comes back through that session, as "After the handoff" of `relay.md` says. When Step 10 posted, Step 11 starts the follow.
    - If `<pr> status` printed a commit after `head`, the review was posted: follow the PR. If a watch of this review still runs as a background command of this session, stop it with TaskStop. Then read `${CLAUDE_SKILL_DIR}/reference/follow.md`, and start at "When the watch exits" with one `<pr> watch --dir <dir> --once`, run in the foreground. It brings the baseline of the watch up to date. When the handoff lists event lines under Next, they and the lines of that exit make one exit. If `MERGED`, `CLOSED`, or `DEADLINE` is among them, it wins: go to The end. A non-zero exit is handled as "When the watch exits" says. Otherwise, run "A later round" once as the catch-up, whatever the lines of that exit are, also for `PENDING` and for an exit with no line. For this exit, the catch-up takes the place of the table of "When the watch exits". A crash can lose the lines of the last exit, and the round reads what GitHub shows now. Step 8 of "A later round" starts the watch. In that file, `<clone>` is the path that Step 3 sets as `CLONE_DIR`.
@@ -109,12 +109,12 @@ Step 3 records these in the state. Then tell the user: Later rounds run with no 
 Always work in the keyed temp clone, also when the current dir is the PR's repo: never run `gh pr checkout` in the user's working tree. The clone dir is keyed by owner, repo, and number, so concurrent reviews don't collide. Reuse that clone when an earlier review of the same PR left it there (git won't clone into a non-empty directory), and stop on clone failure rather than silently continuing:
 
 ```bash
-CLONE_DIR="${TMPDIR:-/tmp}/monet-pr-<owner>-<repo>-<number>"
+CLONE_DIR="${TMPDIR:-/tmp}/monet-pr/<owner>/<repo>/<number>"
 [ -d "$CLONE_DIR/.git" ] || gh repo clone owner/repo "$CLONE_DIR" || { echo "clone failed for owner/repo"; exit 1; }
-cd "$CLONE_DIR"
+(cd "$CLONE_DIR" && gh pr checkout <number> --force)
 ```
 
-Check out the PR in that clone (`gh pr checkout <number>`); if checkout fails, report the error and stop. Then open the state:
+The last line checks out the PR in that clone, with `--force`, since the clone is the skill's own. If the checkout fails, report the error and stop. The cwd of one Bash call does not carry to the next one here, so each later command names the clone (`git -C "$CLONE_DIR"`, or `cd "$CLONE_DIR" &&` in the same command, with `CLONE_DIR` set again in that command or written out as its path), and each `gh pr` command passes `--repo <owner>/<repo>`. Then open the state:
 
 ```bash
 <pr> init --dir <dir> --url <pr-url> --skill-dir "${CLAUDE_SKILL_DIR}"
@@ -134,14 +134,14 @@ If arming fails, go on, and tell the owner that this review has no relay.
 Then gather metadata:
 
 ```bash
-gh pr view <number> --json title,body,author,baseRefName,headRefName,url,headRefOid,files,additions,deletions,commits
+gh pr view <number> --repo owner/repo --json title,body,author,baseRefName,headRefName,url,headRefOid,files,additions,deletions,commits
 ```
 
 Extract title, author, base/head branch, `headRefOid` (head SHA), changed files, additions/deletions, and commits. Construct the base blob URL `https://github.com/owner/repo/blob/<headRefOid>/`.
 
 ## Step 4: Collect the diff and assign files to agents
 
-Collect with `gh pr diff <number>`. If very large (>2000 lines), sample strategically and read full context per file, and record that the diff is sampled with `<pr> set --dir <dir> --sampled true`.
+Collect with `gh pr diff <number> --repo owner/repo`. If very large (>2000 lines), sample strategically and read full context per file, and record that the diff is sampled with `<pr> set --dir <dir> --sampled true`.
 
 If `domain` is not set, derive it now from the languages and paths of the diff, and say which one you chose. Then record it with `<pr> set --dir <dir> --domain "<domain>"`.
 
@@ -149,7 +149,7 @@ Split changed files into `agent_count` roughly equal groups. **Prioritization (a
 
 ## Step 5: Spawn N parallel review sub-agents
 
-Dispatch `agent_count` sub-agents in parallel via the **Agent tool**, passing `model: agent_model` explicitly. Each prompt MUST begin with this calibration:
+Dispatch `agent_count` sub-agents in parallel via the **Agent tool**, passing `model: agent_model` explicitly. Give each sub-agent the path of the clone of Step 3, and tell it to read the code there, by that path. Each prompt MUST begin with this calibration:
 
 > "Apply maximum analytical depth. Examine every edge case, trace every code path, and question every assumption. Do not skim. Read each line as if a production incident depends on it."
 
@@ -211,19 +211,19 @@ Use `#L<start>-L<end>` for multi-line spans. Tone (see Tone rules) applies to ev
 
 This check takes the place of the owner's read in the default mode. Skip it when the findings hold no blocker.
 
-For each blocker, dispatch one agent that gets only that finding and the code, and that answers confirmed or refuted. Pass `model: agent_model` explicitly, dispatch the agents in parallel, and ask each one to start its answer with `confirmed` or `refuted`, then one sentence of evidence. It gets no other finding and no verdict on another blocker.
+For each blocker, dispatch one agent that gets only that finding and the code, and that answers confirmed or refuted. Give it the path of the clone of Step 3, so that it reads the code there. Pass `model: agent_model` explicitly, dispatch the agents in parallel, and ask each one to start its answer with `confirmed` or `refuted`, then one sentence of evidence. It gets no other finding and no verdict on another blocker.
 
-A confirmed blocker stays. A refuted blocker is dropped. A blocker with no verdict is tried once more. Then it is not posted: list it for the owner as unverified.
+A confirmed blocker stays. A refuted blocker is dropped. A blocker with no verdict is tried once more. Then it is not posted: list it for the owner as unverified. Then reach the owner for it as Step 10 says.
 
 ## Step 8: Choose the event and build the payload
 
 **Re-check the thread.** Read what was said since the review started: `gh api repos/owner/repo/pulls/<number>/comments --paginate` for inline comments, and `gh pr view <number> --repo owner/repo --json reviews,comments` for reviews and the conversation. If the thread changed what a draft should say, rewrite the draft. If a draft repeats a point already raised on the same lines, drop it in the default mode, and say so in the chat. Under `--confirm`, drop it from the payload too, but list it in Step 9 as a repeat, so that the user can ask for it back before "post all".
 
-**Choose the event.** At most 15 comments go in one review: Step 6 caps the set, and `<pr> post` does not check the count, so count the `comments` list before you write the payload, and if it holds more than 15, apply the Step 6 bound first. When the result is no finding or nits only, run `<pr> ready --dir <dir>`. It prints `ready`, or `hold:` with the reasons. Approval is not allowed when it prints `hold:`, which covers a sampled diff, a draft, and a PR whose author is the account that posts. The event counts every blocker and suggestion that the review found and that was not refuted, also one that is not posted. A blocker or a suggestion that is dropped as a repeat, or that stays unverified, still gives `COMMENT`, never `APPROVE`. A nit that is dropped as a repeat does not change the event. A finding that Step 7 refuted, and a nit dropped as a repeat, leave the result as it is without them: with nothing else, the result is "No finding", and the table decides.
+**Choose the event.** At most 15 comments go in one review: Step 6 caps the set, and `<pr> post` does not check the count, so count the `comments` list before you write the payload, and if it holds more than 15, apply the Step 6 bound first. When the result is no finding or nits only, run `<pr> ready --dir <dir>`. It prints `ready`, or `hold:` with the reasons. Approval is not allowed when it prints `hold:`, which covers a sampled diff, a draft, and a PR whose author is the account that posts. Also read `decisions` of `<dir>/state.json`. When it holds an entry, read the section Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md`: a decision that forbids approval now holds it as a `hold:` does. The event counts every blocker and suggestion that the review found and that was not refuted, also one that is not posted. A blocker or a suggestion that is dropped as a repeat, or that stays unverified, still gives `COMMENT`, never `APPROVE`. A nit that is dropped as a repeat does not change the event. A finding that Step 7 refuted, and a nit dropped as a repeat, leave the result as it is without them: with nothing else, the result is "No finding", and the table decides.
 
 When a dropped repeat or an unverified blocker holds approval and no comment is left to post, post one `COMMENT` review with an empty `comments` list. The body is not the encouraging body. If a repeat holds approval, the body is one or two sentences under the Voice rules: say that the open point already stands on the PR and name where (the thread, or its file and line), so that the author knows what holds approval. If only an unverified blocker holds it, say in one sentence that one point is still being checked and that approval waits for it, and do not describe that finding. For a sampled diff, this body also says that the PR is too large to read whole, and it suggests a split.
 
-**Keep what holds approval.** Each time the payload is built, write each blocker or suggestion that is dropped as a repeat, and each blocker that stays unverified, to `<dir>/held.json` with `python3` and `json.dumps`. A later round reads this file (Step 11), because a later session may not remember these points. The script reads it too: `<pr> ready` and `<pr> post` count each entry that is not `fixed` or `accepted` as a reason that holds approval. The file is a list of entries `{"round": 1, "kind": "repeat" | "unverified", "severity": "blocker" | "suggestion", "path": "...", "line": 0, "where": "<link of the thread that holds the point, or empty>", "note": "<one line>", "status": "open"}`, where `round` is the number of the round that found the point (1 here), kept as information. A held point and an entry are the same point when they have the same `kind`, `path`, `line`, and `where` (the link of the thread that holds a repeat; empty for an unverified blocker). A write to `<dir>/held.json` never replaces the file: it adds each held point that is not the same point as an entry, whatever the status of the entries. A different point on the same path and line gets its own entry. The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with that point in the payload (Step 10); until then the entry stays as it is. A comment of another point on the same path and line removes nothing. Every other entry stays as it is. A point leaves the file this way when the owner asks for a repeat back under `--confirm` and it is posted, or when it is no longer a repeat and it is posted. Only the thread pass of a later round changes the status of an entry (Step 11). With no file, the first write creates the list. A nit is never written to the file.
+**Keep what holds approval.** Each time the payload is built, write each blocker or suggestion that is dropped as a repeat, and each blocker that stays unverified, to `<dir>/held.json` with `python3` and `json.dumps`. A later round reads this file (Step 11), because a later session may not remember these points. The script reads it too: `<pr> ready` and `<pr> post` count each entry that is not `fixed` or `accepted` as a reason that holds approval. The file is a list of entries `{"round": 1, "kind": "repeat" | "unverified", "severity": "blocker" | "suggestion", "path": "...", "line": 0, "where": "<link of the thread that holds the point, or empty>", "note": "<one line>", "status": "open"}`, where `round` is the number of the round that found the point (1 here), kept as information. A held point and an entry are the same point when they have the same `kind`, `path`, `line`, and `where` (the link of the thread that holds a repeat; empty for an unverified blocker). A write to `<dir>/held.json` never replaces the file: it adds each held point that is not the same point as an entry, whatever the status of the entries. A different point on the same path and line gets its own entry. The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with that point in the payload (Step 10); until then the entry stays as it is. A comment of another point on the same path and line removes nothing. Every other entry stays as it is. A point leaves the file this way when the owner asks for a repeat back under `--confirm` and it is posted, or when it is no longer a repeat and it is posted. Only the thread pass of a later round and a decision of the owner change the status of an entry (Step 11). With no file, the first write creates the list. A nit is never written to the file.
 
 | Result | Post |
 |---|---|
@@ -271,7 +271,9 @@ With `--html`, invoke `monet:paint` via the Skill tool with the output dir `<dir
 
 Build the panels from the raw `draft_comment` strings gathered in Step 6, grouped by severity per Step 6's ordering.
 
-With `--confirm`, end with: "Review complete. No comments have been posted to the PR. Say 'post all' to post every comment above as one review, or tell me which to edit or drop first."
+With `--confirm`, end with: "Review complete. No comments have been posted to the PR. Say 'post all' to post every comment above as one review, or tell me which to edit or drop first." Under `--confirm`, the drafts now wait: reach the owner as Step 10 says.
+
+From here on, when the owner gives an instruction that steers this review, read the section Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md`, and store it as that section says before you act on it.
 
 ## Step 10: Post
 
@@ -287,11 +289,15 @@ On exit 0, the last line starts with `posted`: `posted <url> <review id> <event>
 |---|---|---|
 | 4 | This session is not the driver of the review, or the state conflicts with the request. | Post nothing, and tell the owner. |
 | 5 | `gh` acts as an account other than the one that opened the review. | Post nothing, and tell the owner which account the message names. |
-| 6 | The PR moved: it is not open, or its head is not the `commit_id`. It prints `moved <state> <head>`. | If the state is not `OPEN`, post nothing and tell the owner. Otherwise review the new commits first, anchor each comment again, and build the payload again with the printed head as `commit_id`, then run Steps 7 to 9 again on the result. Under `--confirm`, post only after a new "post all". |
+| 6 | The PR moved: it is not open, or its head is not the `commit_id`. It prints `moved <state> <head>`. | If the state is not `OPEN`, post nothing, run `<pr> set --dir <dir> --status done --reason merged` for `MERGED`, or the same with `--reason closed` for `CLOSED`, run `node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, tell the owner in one line, and stop: there is nothing to follow. Otherwise review the new commits first, anchor each comment again, and build the payload again with the printed head as `commit_id`, then run Steps 7 to 9 again on the result. Under `--confirm`, post only after a new "post all". |
 | 7 | A guard refused. It prints `refused: <reason>`. | Post nothing, and tell the owner the printed reason. |
 | 8 | GitHub rejected the review, and nothing was recorded as posted. It prints the response body. | Fix the anchor that the response names, and post again. Under `--confirm`, post again only after a new "post all". |
 
 Exit 2 and exit 3 are a usage error and any other failure. Tell the owner the message. After exit 3 the review may have reached GitHub, so run `<pr> post` once more with the same payload, which adopts that review rather than sending a second one. If it fails again, tell the owner.
+
+**Reach the owner in round 1.** For an unverified blocker (Step 7), for drafts that wait for "post all" under `--confirm` (Step 9), and for a blocked post (exit 4, 5, or 7 of `<pr> post`, or a denied permission), read the section Reach the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md` and do what it says: the status and the reason, the chat, and a push notification. `<pr> post` clears the status and the reason on exit 0, so set the `waiting-owner` of an unverified blocker after the post. Under `--confirm`, the reason while the drafts wait is `drafts wait for post all`. A blocked post wins over the other two: while it waits, its reason is `post blocked`.
+
+From here on, when the owner gives an instruction that steers this review, read the section Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md`, and store it as that section says before you act on it.
 
 Last, tell the owner in one line, with the review link.
 

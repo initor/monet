@@ -51,6 +51,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   RelayError, newestFields, readJSON, sessionId, spawnCommand, transcriptPath, writeJSONAtomic,
@@ -74,6 +75,8 @@ const USAGE = [
   '       pr.mjs kickoff --dir <d> --handoff <file> [--mode <m>]',
 ].join('\n');
 const PR_URL = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
+// SAFE_NAME is the form of an owner or a repo that names a folder of the state dir.
+const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 const STATUSES = ['reviewing', 'watching', 'waiting-owner', 'approved', 'done'];
 const THREAD_STATUSES = ['open', 'fixed', 'accepted', 'pushed-back', 'escalated'];
 const ARRAYS = ['rounds', 'threads', 'replies', 'decisions'];
@@ -161,9 +164,14 @@ function utcStamp(iso) {
   return new Date(iso).toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
 }
 
+// parseUrl refuses an owner or a repo that is `.` or `..`, or that holds a
+// character outside A-Z a-z 0-9 . _ -, so that no URL leads out of the pr/ folder.
 function parseUrl(url) {
   const m = PR_URL.exec(url || '');
   if (!m) throw usageError(`not a GitHub PR URL: ${url}`);
+  for (const name of [m[1], m[2]]) {
+    if (!SAFE_NAME.test(name) || name === '.' || name === '..') throw usageError(`not a GitHub PR URL: ${url}`);
+  }
   return { owner: m[1], repo: m[2], number: Number(m[3]) };
 }
 
@@ -265,10 +273,14 @@ function needSession() {
   return sid;
 }
 
+// cmdDir prints <data dir>/pr/<owner>/<repo>/<number> as an absolute path. A
+// leading `~` or `~/` of the data dir is the home dir.
 function cmdDir(flags) {
   need(flags, 'url', 'data-dir');
   const { owner, repo, number } = parseUrl(flags.url);
-  return path.join(flags['data-dir'], 'pr', `${owner}-${repo}-${number}`);
+  let data = flags['data-dir'];
+  if (data === '~' || data.startsWith('~/')) data = path.join(os.homedir(), data.slice(1));
+  return path.resolve(data, 'pr', owner, repo, String(number));
 }
 
 // moveAside renames an existing state dir to <dir>.<UTC stamp>, with -1, -2,
@@ -457,8 +469,10 @@ function heldReasons(dir) {
 }
 
 // holdReasons lists each reason that holds approval, in a fixed order. An
-// empty list means the review may approve. An open suggestion thread of a
-// round that posted an APPROVE rode in that approval, so it holds no later one.
+// empty list means the review may approve. An open or pushed-back suggestion
+// thread of a round that posted an APPROVE rode in that approval, so it holds
+// no later one. An open or pushed-back thread whose severity is not one of
+// SEVERITIES holds, as a blocker would.
 function holdReasons(state, view, flags) {
   const deltaBlockers = flags['delta-blockers'] === undefined ? 0 : intFlag(flags, 'delta-blockers', 0);
   const reasons = [];
@@ -469,10 +483,10 @@ function holdReasons(state, view, flags) {
   if (view.author && view.author.login === state.me) reasons.push('author is me');
   const approved = (t) => state.rounds.some((r) => r.n === t.round && r.event === 'APPROVE');
   for (const t of state.threads) {
-    if (t.severity === 'suggestion' && t.status === 'open' && approved(t)) continue;
-    if (['blocker', 'suggestion'].includes(t.severity) && ['open', 'pushed-back'].includes(t.status)) {
-      reasons.push(`thread ${t.id} ${t.severity} ${t.status}`);
-    }
+    if (!['open', 'pushed-back'].includes(t.status)) continue;
+    if (!SEVERITIES.includes(t.severity)) reasons.push(`thread ${t.id} unknown severity`);
+    else if (t.severity === 'suggestion' && approved(t)) continue;
+    else if (['blocker', 'suggestion'].includes(t.severity)) reasons.push(`thread ${t.id} ${t.severity} ${t.status}`);
   }
   for (const t of state.threads) {
     if (t.status === 'escalated') reasons.push(`thread ${t.id} escalated`);
@@ -519,7 +533,7 @@ function findPosted(state, round, review) {
   const recorded = new Set(state.rounds.map((x) => x.review_id).filter((id) => id !== null && id !== undefined));
   return parsePages(text, 'reviews').find((r) => r && r.user && r.user.login === state.me
     && !recorded.has(r.id) && r.state === REVIEW_STATES[review.event]
-    && r.commit_id === review.commit_id && r.body === review.body
+    && r.commit_id === review.commit_id && typeof r.body === 'string' && sameText(r.body, review.body)
     && typeof r.submitted_at === 'string' && Date.parse(r.submitted_at) >= since) || null;
 }
 
@@ -539,7 +553,8 @@ function readSent(dir, n) {
 }
 
 // fetchThreads returns one thread per comment of the posted review, with the
-// severity of the payload comment that has the same path, line, and body.
+// severity of the payload comment that has the same path, line, and body (by
+// sameText).
 function fetchThreads(state, payload, reviewId, n) {
   const { owner, repo, number } = state.pr;
   const text = gh(['api', `repos/${owner}/${repo}/pulls/${number}/reviews/${reviewId}/comments`, '--paginate']);
@@ -548,7 +563,8 @@ function fetchThreads(state, payload, reviewId, n) {
   for (const c of parsePages(text, 'review comments')) {
     const line = c.line ?? c.original_line ?? null;
     const i = payload.review.comments.findIndex((p, k) => !used.has(k)
-      && p.path === c.path && p.line === line && p.body === c.body);
+      && p.path === c.path && p.line === line && typeof c.body === 'string' && typeof p.body === 'string'
+      && sameText(p.body, c.body));
     if (i >= 0) used.add(i);
     threads.push({ id: c.id, path: c.path, line, severity: i >= 0 ? payload.meta[i].severity : null,
       round: n, status: 'open', last_reply_seen: 0, pushbacks: 0 });
@@ -628,6 +644,12 @@ function cmdPost(flags) {
   // The round is recorded as posted in one write, only after its threads were
   // read, so that a failure before it leaves a round that the next post resumes.
   const threads = fetchThreads(state, sent, posted.id, n);
+  // A read that gives another number of comments than the review sent is
+  // stale: nothing is recorded, and the next post adopts the review and reads again.
+  if (threads.length !== sent.review.comments.length) {
+    throw new RelayError(3, `pr: GitHub gave ${threads.length} comments of review ${posted.id}, and the payload `
+      + `has ${sent.review.comments.length}; run post again to read them again`);
+  }
   const { event } = sent.review;
   Object.assign(round, { review_id: posted.id, event, posted_at: adopted ? posted.submitted_at : at });
   state.threads.push(...threads);
