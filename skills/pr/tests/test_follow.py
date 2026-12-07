@@ -11,6 +11,22 @@ HEADINGS = ['Start the watch', 'When the watch exits', 'A later round', 'Pushbac
 # ready, and post (Task 5), watch (Task 9), reply and delta-base (Task 10).
 VERBS = {'dir', 'init', 'status', 'set', 'thread set', 'decide', 'ready', 'post', 'watch', 'reply', 'delta-base'}
 LATER_ROUND = ['HEAD', 'REPLY', 'RESOLVED', 'REOPENED', 'REVIEW_REQUESTED', 'DISMISSED', 'DRAFT']
+# The rule for held.json, as SKILL.md Step 8 and step 4 of A later round both state it.
+HELD_RULE = (
+    'A held point and an entry are the same point when they have the same `kind`, `path`, `line`, and `where` '
+    '(the link of the thread that holds a repeat; empty for an unverified blocker).',
+    'A write to `<dir>/held.json` never replaces the file: it adds each held point that is not the same point as '
+    'an entry, whatever the status of the entries. A different point on the same path and line gets its own entry.',
+    'The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with that '
+    'point in the payload',
+    'until then it stays `open`.',
+    'A comment of another point on the same path and line removes nothing. Every other entry stays as it is.',
+)
+HELD_RULE_GONE = (
+    'It removes the entry of a point that this build posts as a comment',
+    'that has no entry yet with the same path and line',
+    'and leaves the file, and one that the check refutes leaves the file too',
+)
 
 
 def raw_section(text, heading):
@@ -145,10 +161,16 @@ class Follow(unittest.TestCase):
 
     def test_held_entries_are_added_and_removed(self):
         body = self.section('A later round')
-        self.assertIn('A write to `<dir>/held.json` never replaces the file: it adds each held point that has no '
-                      'entry yet with the same path and line, whatever the status of that entry.', body)
-        self.assertIn('It removes the entry of a point that this build posts as a comment. Every other entry stays '
-                      'as it is.', body)
+        for needle in HELD_RULE:
+            with self.subTest(needle=needle):
+                self.assertIn(needle, body)
+        for gone in HELD_RULE_GONE:
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, body)
+        self.assertIn('When it exits 0, remove from `<dir>/held.json` the entries of the points that the payload '
+                      'posted, by the remove rule of step 4.', body)
+        self.assertIn('its entry leaves the file by the remove rule of step 4. One that the check refutes leaves the '
+                      'file in this pass.', body)
         self.assertNotIn('replaces the entries of round', body)
         self.assertNotIn('is not added a second time', body)
 

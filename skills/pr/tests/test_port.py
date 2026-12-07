@@ -81,10 +81,24 @@ class PrPort(unittest.TestCase):
                       'and each blocker that stays unverified, to `<dir>/held.json` with `python3` and '
                       '`json.dumps`.', step)
         self.assertIn('A nit is never written to the file.', step)
-        self.assertIn('A write to `<dir>/held.json` never replaces the file: it adds each held point that has no '
-                      'entry yet with the same path and line, whatever the status of that entry.', step)
-        self.assertIn('It removes the entry of a point that this build posts as a comment. Every other entry stays '
-                      'as it is.', step)
+        for needle in (
+            'A held point and an entry are the same point when they have the same `kind`, `path`, `line`, and '
+            '`where` (the link of the thread that holds a repeat; empty for an unverified blocker).',
+            'A write to `<dir>/held.json` never replaces the file: it adds each held point that is not the same '
+            'point as an entry, whatever the status of the entries. A different point on the same path and line '
+            'gets its own entry.',
+            'The entry of a point that is posted as a comment leaves the file only after `<pr> post` exits 0 with '
+            'that point in the payload (Step 10); until then it stays `open`.',
+            'A comment of another point on the same path and line removes nothing. Every other entry stays as it is.',
+            'Only the thread pass of a later round changes the status of an entry (Step 11).',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, step)
+        for gone in ('It removes the entry of a point that this build posts as a comment',
+                     'that has no entry yet with the same path and line',
+                     'Only a later round changes the status'):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, step)
         self.assertNotIn('replaces the entries of round', step)
         self.assertNotIn('is not added a second time', step)
         self.assertIn('"round": 1', step)
