@@ -143,12 +143,14 @@ class Follow(unittest.TestCase):
         self.assertIn('stop the watch if one runs', body)
         self.assertIn('tell the owner in one line', body)
 
-    def test_held_entries_of_other_rounds_are_kept(self):
+    def test_held_entries_are_added_and_removed(self):
         body = self.section('A later round')
-        self.assertIn('Building the payload of round `<round>` replaces the entries of round `<round>` in '
-                      '`<dir>/held.json` and keeps every entry of another round as it is.', body)
-        self.assertIn('A point that an open entry already holds (the same path and line) is not added a second '
-                      'time.', body)
+        self.assertIn('A write to `<dir>/held.json` never replaces the file: it adds each held point that has no '
+                      'entry yet with the same path and line, whatever the status of that entry.', body)
+        self.assertIn('It removes the entry of a point that this build posts as a comment. Every other entry stays '
+                      'as it is.', body)
+        self.assertNotIn('replaces the entries of round', body)
+        self.assertNotIn('is not added a second time', body)
 
     def test_sampled_delta_is_lasting(self):
         body = self.section('A later round')
@@ -162,6 +164,12 @@ class Follow(unittest.TestCase):
         self.assertIn('git -C <clone> diff <commit> HEAD -- <files>', body)
         self.assertIn('Count the lines of this limited delta for the agent count and for the sample limit.', body)
         self.assertIn('Keep a finding only when its line is also in the PR diff (`gh pr diff <number>`).', body)
+
+    def test_held_only_round_posts_no_review(self):
+        body = self.section('A later round')
+        self.assertIn('In a later round, a point that is only held is not a new finding: a round whose only new '
+                      'points are held posts no review, as step 5 says. The empty `COMMENT` of Step 8 belongs to '
+                      'round 1 only.', body)
 
     def test_pushback_limit_escalates(self):
         body = self.section('Pushback and escalation')
