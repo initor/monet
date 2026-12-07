@@ -14,12 +14,24 @@
 //   node pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]
 //   node pr.mjs delta-base --dir <d> --clone <path>
 //   node pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]
+//   node pr.mjs driver show --dir <d>
+//   node pr.mjs driver release --dir <d>
+//   node pr.mjs driver take --dir <d> [--steal <session id>]
+//   node pr.mjs kickoff --dir <d> --handoff <file> [--mode <m>]
 //
 // The state is <d>/state.json (version 1). Each write is a rename of a temp file
 // in the same dir. init reads the login of this account and the author of the
 // PR with gh, and makes this session the driver. MONET_PR_NOW (an ISO time)
 // replaces the system clock, and CLAUDE_CODE_SESSION_ID names this session.
-// post and reply are the only verbs that write to GitHub.
+// post and reply are the only verbs that write to GitHub. init refuses a
+// state that is not done (exit 4, `state exists: <status>`).
+//
+// The driver is the one session that may post. driver take makes this session
+// the driver when no session is, or when --steal names the session that is;
+// driver release frees it. When another session drives, both exit 4 and print
+// `driver <session> <name>` on stderr. kickoff prints the claude --bg command
+// that starts the next session of a relay, with a kickoff text that names the
+// handoff file.
 //
 // watch polls the PR, keeps its baseline and pending event lines in
 // <d>/watch.json, and appends each line it prints to <d>/events.log. It prints
@@ -30,8 +42,9 @@
 // watch write `sleep <seconds>` to stderr before each sleep.
 //
 // Exit codes: 0 done. 2 usage error or a missing input (also: no session id).
-// 3 any other failure. 4 this session is not the driver. 5 gh acts as another
-// account than `me`. 6 the PR moved (prints `moved <state> <head>`). 7 a guard
+// 3 any other failure. 4 this session is not the driver, or the state
+// conflicts with the request. 5 gh acts as another account than `me`.
+// 6 the PR moved (prints `moved <state> <head>`). 7 a guard
 // refused (prints `refused: <reason>`). 8 GitHub rejected the post (prints the
 // response body), and nothing was recorded as posted.
 
@@ -39,7 +52,9 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { RelayError, readJSON, sessionId, writeJSONAtomic } from '../../../hooks/relay-lib.mjs';
+import {
+  RelayError, newestFields, readJSON, sessionId, spawnCommand, transcriptPath, writeJSONAtomic,
+} from '../../../hooks/relay-lib.mjs';
 
 const USAGE = [
   'usage: pr.mjs dir --url <pr-url> --data-dir <path>',
@@ -53,6 +68,10 @@ const USAGE = [
   '       pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]',
   '       pr.mjs delta-base --dir <d> --clone <path>',
   '       pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]',
+  '       pr.mjs driver show --dir <d>',
+  '       pr.mjs driver release --dir <d>',
+  '       pr.mjs driver take --dir <d> [--steal <session id>]',
+  '       pr.mjs kickoff --dir <d> --handoff <file> [--mode <m>]',
 ].join('\n');
 const PR_URL = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
 const STATUSES = ['reviewing', 'watching', 'waiting-owner', 'approved', 'done'];
@@ -73,7 +92,13 @@ const FLAGS = {
   reply: { values: ['dir', 'thread', 'body-file'], switches: ['pushback', 'confirmed'] },
   'delta-base': { values: ['dir', 'clone'], switches: [] },
   watch: { values: ['dir', 'quiet', 'max-seconds'], switches: ['once'] },
+  'driver show': { values: ['dir'], switches: [] },
+  'driver release': { values: ['dir'], switches: [] },
+  'driver take': { values: ['dir', 'steal'], switches: [] },
+  kickoff: { values: ['dir', 'handoff', 'mode'], switches: [] },
 };
+// TWO_WORD_VERBS take a second word, as in `thread set`.
+const TWO_WORD_VERBS = ['thread', 'driver'];
 const VIEW_FIELDS = 'state,isDraft,headRefOid,author';
 const EVENTS = ['APPROVE', 'COMMENT'];
 // SEVERITIES are the severity words that SKILL.md gives a draft comment.
@@ -99,8 +124,8 @@ class Outcome extends RelayError {}
 function parseArgs(argv) {
   let verb = argv[0];
   let rest = argv.slice(1);
-  if (verb === 'thread') {
-    verb = `thread ${rest[0]}`;
+  if (TWO_WORD_VERBS.includes(verb)) {
+    verb = `${verb} ${rest[0]}`;
     rest = rest.slice(1);
   }
   const spec = FLAGS[verb];
@@ -199,7 +224,8 @@ function stateFile(dir) {
 }
 
 // loadState returns the state in <dir>, or throws: exit 2 when there is no
-// state file, exit 3 when it is not a version 1 state.
+// state file, exit 3 when it is not a version 1 state or names no PR (an
+// object with a string owner and repo, and a whole number of 1 or more).
 function loadState(dir) {
   const file = stateFile(dir);
   if (!fs.existsSync(file)) throw usageError(`no state at ${file}`);
@@ -208,6 +234,10 @@ function loadState(dir) {
   if (!plain || state.version !== 1 || ARRAYS.some((k) => !Array.isArray(state[k]))) {
     throw new RelayError(3, `pr: ${file} is not a version 1 state`);
   }
+  const { pr } = state;
+  const named = pr && typeof pr === 'object' && !Array.isArray(pr) && typeof pr.owner === 'string'
+    && typeof pr.repo === 'string' && Number.isSafeInteger(pr.number) && pr.number > 0;
+  if (!named) throw new RelayError(3, `pr: ${file} has no valid pr`);
   return state;
 }
 
@@ -226,6 +256,13 @@ function oneOf(value, allowed, what) {
   return value;
 }
 
+// needSession returns the id of this session, or throws exit 2 when it is not set.
+function needSession() {
+  const sid = sessionId();
+  if (!sid) throw usageError('CLAUDE_CODE_SESSION_ID is not set, so this session cannot drive a review');
+  return sid;
+}
+
 function cmdDir(flags) {
   need(flags, 'url', 'data-dir');
   const { owner, repo, number } = parseUrl(flags.url);
@@ -242,22 +279,40 @@ function moveAside(dir, iso) {
   fs.renameSync(dir, target);
 }
 
+// oldStatus returns the status of the state in <dir>, 'unreadable' when its
+// state file is not a version 1 state with a known status, or null when there
+// is no state file.
+function oldStatus(dir) {
+  if (!fs.existsSync(stateFile(dir))) return null;
+  try {
+    const { status } = loadState(dir);
+    return STATUSES.includes(status) ? status : 'unreadable';
+  } catch (e) {
+    if (e instanceof RelayError) return 'unreadable';
+    throw e;
+  }
+}
+
+// cmdInit writes a fresh state. A done state is moved aside first; any other
+// state, also one that cannot be read, is exit 4. A dir with no state file is
+// used as it is.
 function cmdInit(flags) {
   need(flags, 'dir', 'url', 'skill-dir');
-  const sid = sessionId();
-  if (!sid) throw usageError('CLAUDE_CODE_SESSION_ID is not set, so this session cannot drive a review');
+  const sid = needSession();
   const { owner, repo, number } = parseUrl(flags.url);
   const agents = flags.agents === undefined ? 3 : intFlag(flags, 'agents', 1);
   if (flags.model === '') throw usageError('--model is empty');
   const at = now();
+  const dir = path.resolve(flags.dir);
+  const old = oldStatus(dir);
+  if (old !== null && old !== 'done') throw new RelayError(4, `state exists: ${old}`);
   const me = gh(['api', 'user', '--jq', '.login']).trim();
   if (!me) throw new RelayError(3, 'pr: gh returned no login for this account');
   const view = gh(['pr', 'view', String(number), '--repo', `${owner}/${repo}`, '--json', 'author']);
   let author = '';
   try { author = JSON.parse(view).author.login; } catch (e) { author = ''; }
   if (typeof author !== 'string' || !author) throw new RelayError(3, `pr: gh returned no author for ${owner}/${repo}#${number}`);
-  const dir = path.resolve(flags.dir);
-  moveAside(dir, at);
+  if (old === 'done') moveAside(dir, at);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   saveState(dir, {
     version: 1,
@@ -285,16 +340,22 @@ function cmdStatus(flags) {
   need(flags, 'dir');
   const s = loadState(flags.dir);
   const count = (status) => s.threads.filter((t) => t.status === status).length;
-  const driver = s.driver ? `${s.driver.session}${s.driver.name ? ` ${s.driver.name}` : ''}` : 'none';
   return [
     `pr ${s.pr.owner}/${s.pr.repo}#${s.pr.number} ${s.pr.url}`,
     `status ${s.status}${s.reason ? ` (${s.reason})` : ''}`,
-    `driver ${driver}`,
+    driverLine(s.driver),
     `mode confirm=${s.mode.confirm} html=${s.mode.html}`,
     `head ${s.reviewed_head || 'none'}`,
     `rounds ${s.rounds.length}`,
     `threads ${THREAD_STATUSES.map((k) => `${k}=${count(k)}`).join(' ')}`,
   ].join('\n');
+}
+
+// driverLine is `driver <session> <name>`, `driver <session>` when the name
+// is empty, or `driver none`.
+function driverLine(driver) {
+  if (!driver) return 'driver none';
+  return `driver ${driver.session}${driver.name ? ` ${driver.name}` : ''}`;
 }
 
 // cmdSet applies every given flag, or none of them when one is bad. A new
@@ -713,7 +774,9 @@ function cmdReply(flags) {
 // head when, after a fetch, the clone has it and it is an ancestor of the
 // current head of the PR (the ref refs/pull/<n>/head of origin), else WHOLE
 // (nothing was reviewed yet, or a force-push removed the reviewed head). The
-// PR head comes from the remote, not from the checkout of the clone. An empty
+// PR head comes from the remote, not from the checkout of the clone: it is
+// fetched into the private ref refs/monet/pr-<n> and read from there, as a
+// second fetch in the clone can overwrite the shared FETCH_HEAD. An empty
 // reviewed head prints WHOLE with no fetch.
 function cmdDeltaBase(flags) {
   need(flags, 'dir', 'clone');
@@ -731,11 +794,12 @@ function cmdDeltaBase(flags) {
     return new RelayError(3, `pr: git -C ${flags.clone} ${what} failed: ${why}`);
   };
   const prRef = `refs/pull/${state.pr.number}/head`;
+  const localRef = `refs/monet/pr-${state.pr.number}`;
   let prHead;
   try {
     git(['fetch', 'origin']);
-    git(['fetch', 'origin', prRef]);
-    prHead = git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}']).trim();
+    git(['fetch', 'origin', `+${prRef}:${localRef}`]);
+    prHead = git(['rev-parse', '--verify', `${localRef}^{commit}`]).trim();
   } catch (e) { throw failed(`fetch origin ${prRef}`, e); }
   try { git(['cat-file', '-e', `${head}^{commit}`]); } catch (e) { return 'WHOLE'; }
   try { git(['merge-base', '--is-ancestor', head, prHead]); } catch (e) {
@@ -976,6 +1040,73 @@ function cmdWatch(flags) {
   }
 }
 
+function cmdDriverShow(flags) {
+  need(flags, 'dir');
+  return driverLine(loadState(flags.dir).driver);
+}
+
+// cmdDriverRelease frees the driver when this session holds it. A free driver
+// stays free.
+function cmdDriverRelease(flags) {
+  need(flags, 'dir');
+  const sid = needSession();
+  const state = loadState(flags.dir);
+  if (!state.driver) return '';
+  if (state.driver.session !== sid) throw new RelayError(4, driverLine(state.driver));
+  state.driver = null;
+  saveState(flags.dir, state);
+  return '';
+}
+
+// sessionName is the name of this session: that of the job, else of the
+// transcript, else ''. spawnCommand names a session by the same order.
+async function sessionName() {
+  const job = process.env.CLAUDE_JOB_DIR ? readJSON(path.join(process.env.CLAUDE_JOB_DIR, 'state.json')) : {};
+  if (typeof job.name === 'string' && job.name) return job.name;
+  let file = '';
+  try { file = transcriptPath(); } catch (e) { if (!(e instanceof RelayError)) throw e; }
+  const seen = await newestFields(file);
+  return seen.agentName || seen.customTitle || '';
+}
+
+// cmdDriverTake makes this session the driver when the driver is free, is this
+// session, or is the session that --steal names. The name is read before the
+// state, so that the check and the write stay close together.
+async function cmdDriverTake(flags) {
+  need(flags, 'dir');
+  const sid = needSession();
+  const name = await sessionName();
+  const state = loadState(flags.dir);
+  const held = state.driver;
+  if (held && held.session !== sid && held.session !== flags.steal) throw new RelayError(4, driverLine(held));
+  state.driver = { session: sid, name, at: now() };
+  saveState(flags.dir, state);
+  return '';
+}
+
+// cmdKickoff prints the command that starts the next session of a relay. The
+// relay releases the driver before it starts that session, so a free driver
+// is allowed; while another session drives, it is exit 4.
+async function cmdKickoff(flags) {
+  need(flags, 'dir', 'handoff');
+  if (flags.mode === '') throw usageError('--mode is empty');
+  const handoff = path.resolve(flags.handoff);
+  if (!fs.existsSync(handoff)) throw usageError(`no handoff at ${handoff}`);
+  const state = loadState(flags.dir);
+  if (state.driver && state.driver.session !== sessionId()) throw new RelayError(4, driverLine(state.driver));
+  const { owner, repo, number } = state.pr;
+  const url = `https://github.com/${owner}/${repo}/pull/${number}`;
+  const { command } = await spawnCommand({
+    fallbackName: `pr ${owner}/${repo}#${number}`,
+    mode: flags.mode,
+    kickoff: ({ name, sid }) => `pr relay kickoff: ${url}, from session ${name} (${sid}).\n\n`
+      + 'The handoff relay started this session, and the session named above has stopped working. '
+      + `Invoke the monet:pr skill with the arguments \`${url}\`. It finds the saved state and resumes the review. `
+      + `First read the handoff at ${handoff}.`,
+  });
+  return command;
+}
+
 const VERBS = {
   dir: cmdDir,
   init: cmdInit,
@@ -988,11 +1119,15 @@ const VERBS = {
   reply: cmdReply,
   'delta-base': cmdDeltaBase,
   watch: cmdWatch,
+  'driver show': cmdDriverShow,
+  'driver release': cmdDriverRelease,
+  'driver take': cmdDriverTake,
+  kickoff: cmdKickoff,
 };
 
 try {
   const { verb, flags } = parseArgs(process.argv.slice(2));
-  const out = VERBS[verb](flags);
+  const out = await VERBS[verb](flags);
   if (out) console.log(out);
 } catch (e) {
   if (e instanceof Outcome) {

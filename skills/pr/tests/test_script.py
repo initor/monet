@@ -59,8 +59,15 @@ class StateCommands(unittest.TestCase):
     def write_state(self, state):
         self.state_file.write_text(json.dumps(state), encoding='utf-8')
 
+    def finish(self):
+        """Mark the state done, so that the next init replaces it."""
+        state = self.state()
+        state['status'] = 'done'
+        self.write_state(state)
+
     def with_threads(self):
-        self.init()
+        if not self.state_file.exists():
+            self.init()
         state = self.state()
         state['threads'] = [
             {'id': 101, 'path': 'a.go', 'line': 7, 'severity': 'blocker', 'round': 1, 'status': 'open',
@@ -113,6 +120,7 @@ class StateCommands(unittest.TestCase):
         ])
         self.assertEqual(self.state_file.stat().st_mode & 0o077, 0)
         # The flags set the mode and the config.
+        self.finish()
         self.init('--confirm', '--html', '--domain', 'go services', '--agents', '5', '--model', 'sonnet',
                   now='2026-12-05T11:00:00Z')
         state = self.state()
@@ -122,12 +130,14 @@ class StateCommands(unittest.TestCase):
 
     def test_init_moves_an_old_state_aside(self):
         self.init()
+        self.finish()
         first = self.state()
         self.init(now='2026-12-05T10:00:05Z')
         aside = Path(f'{self.dir}.20261205T100005Z')
         self.assertEqual(json.loads((aside / 'state.json').read_text(encoding='utf-8')), first)
         self.assertEqual(self.state()['driver']['at'], '2026-12-05T10:00:05Z')
         # A second move in the same second does not overwrite the first.
+        self.finish()
         self.init(now='2026-12-05T10:00:05Z')
         self.assertTrue(aside.is_dir())
         self.assertTrue(Path(f'{aside}-1').is_dir())
@@ -1609,6 +1619,264 @@ class ReplyCommand(unittest.TestCase):
         self.assertEqual(fakegh.calls(self.tmp), [])
 
 
+def shell_quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def kickoff_text(handoff, name='pr o/r#12', sid='sess-1'):
+    return (f'pr relay kickoff: {URL}, from session {name} ({sid}).\n\n'
+            'The handoff relay started this session, and the session named above has stopped working. '
+            f'Invoke the monet:pr skill with the arguments `{URL}`. It finds the saved state and resumes the '
+            f'review. First read the handoff at {handoff}.')
+
+
+# The env keys through which a run could read the job, the hook state, or the transcript of a real session.
+SESSION_KEYS = ('CLAUDE_CODE_SESSION_ID', 'MONET_PR_NOW', 'CLAUDE_JOB_DIR', 'CLAUDE_CONFIG_DIR',
+                'CLAUDE_RELAY_STATE_DIR', 'CLAUDE_EFFORT')
+
+
+@unittest.skipUnless(NODE, 'node is not on PATH')
+class DriverCommands(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / 'state'
+        self.dir.mkdir()
+        self.state_file = self.dir / 'state.json'
+        self.config_dir = self.tmp / 'config'
+        self.relay_dir = self.tmp / 'relay'
+        self.relay_dir.mkdir()
+        self.payload_file = self.tmp / 'payload.json'
+        self.write_state(base_state(driver={'session': 'sess-1', 'name': 'first', 'at': NOW}))
+        view = {'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'author': {'login': 'builder'}}
+        self.gh_env = fakegh.install(self.tmp, [
+            {'match': '--method POST', 'stdout': POSTED},
+            {'match': 'api user', 'stdout': 'reviewer\n'},
+            {'match': 'pr view 12', 'stdout': json.dumps(view)},
+        ])
+
+    def run_pr(self, *args, sid='sess-1', code=0, now=NOW):
+        env = {k: v for k, v in os.environ.items() if k not in SESSION_KEYS}
+        env.update(self.gh_env)
+        env.update({'CLAUDE_CODE_SESSION_ID': sid, 'MONET_PR_NOW': now, 'CLAUDE_CONFIG_DIR': str(self.config_dir),
+                    'CLAUDE_RELAY_STATE_DIR': str(self.relay_dir)})
+        proc = subprocess.run([NODE, str(SCRIPT), *args], capture_output=True, text=True, env=env, cwd=self.tmp,
+                              timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc
+
+    def driver(self, verb, *extra, sid='sess-1', code=0, now=NOW):
+        return self.run_pr('driver', verb, '--dir', str(self.dir), *extra, sid=sid, code=code, now=now)
+
+    def state(self):
+        return json.loads(self.state_file.read_text(encoding='utf-8'))
+
+    def write_state(self, state):
+        self.state_file.write_text(json.dumps(state), encoding='utf-8')
+
+    def edit_state(self, **fields):
+        state = self.state()
+        state.update(fields)
+        self.write_state(state)
+
+    def transcript(self, sid, name):
+        path = self.config_dir / 'projects' / '-demo' / f'{sid}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'type': 'agent-name', 'agentName': name}) + '\n', encoding='utf-8')
+
+    def assert_refused(self, proc, before, line):
+        self.assertEqual((proc.stdout, proc.stderr), ('', line + '\n'))
+        self.assertEqual(self.state(), before)
+
+    def init(self, code=0):
+        return self.run_pr('init', '--dir', str(self.dir), '--url', URL, '--skill-dir', '/skills/pr', code=code,
+                           now='2026-12-05T11:00:00Z')
+
+    def test_show_prints_the_driver(self):
+        self.assertEqual(self.driver('show', sid='sess-9').stdout, 'driver sess-1 first\n')
+        self.edit_state(driver={'session': 'sess-1', 'name': '', 'at': NOW})
+        self.assertEqual(self.driver('show').stdout, 'driver sess-1\n')
+        self.edit_state(driver=None)
+        self.assertEqual(self.driver('show').stdout, 'driver none\n')
+
+    def test_take_when_free(self):
+        self.edit_state(driver=None)
+        self.transcript('sess-2', 'pr helper')
+        self.assertEqual(self.driver('take', sid='sess-2', now='2026-12-05T11:00:00Z').stdout, '')
+        self.assertEqual(self.state()['driver'], {'session': 'sess-2', 'name': 'pr helper', 'at': '2026-12-05T11:00:00Z'})
+        self.assertEqual(self.driver('show').stdout, 'driver sess-2 pr helper\n')
+        # The driver takes again: it stays the driver, with a new time.
+        self.driver('take', sid='sess-2', now='2026-12-05T12:00:00Z')
+        self.assertEqual(self.state()['driver'], {'session': 'sess-2', 'name': 'pr helper', 'at': '2026-12-05T12:00:00Z'})
+        # With no session id, nobody can take.
+        before = self.state()
+        self.driver('take', sid='', code=2)
+        self.assertEqual(self.state(), before)
+
+    def test_take_refuses_a_live_driver(self):
+        before = self.state()
+        self.assert_refused(self.driver('take', sid='sess-2', code=4), before, 'driver sess-1 first')
+        self.edit_state(driver={'session': 'sess-1', 'name': '', 'at': NOW})
+        before = self.state()
+        self.assert_refused(self.driver('take', sid='sess-2', code=4), before, 'driver sess-1')
+
+    def test_take_steals_the_named_driver(self):
+        self.driver('take', '--steal', 'sess-1', sid='sess-2', now='2026-12-05T11:00:00Z')
+        self.assertEqual(self.state()['driver'], {'session': 'sess-2', 'name': '', 'at': '2026-12-05T11:00:00Z'})
+        # A steal when the driver is free is a take.
+        self.edit_state(driver=None)
+        self.driver('take', '--steal', 'sess-1', sid='sess-3')
+        self.assertEqual(self.state()['driver']['session'], 'sess-3')
+
+    def test_steal_of_a_stale_name_is_refused(self):
+        # Two sessions steal from the same old driver, one after the other: the first wins.
+        self.transcript('sess-2', 'second')
+        self.driver('take', '--steal', 'sess-1', sid='sess-2')
+        before = self.state()
+        self.assert_refused(self.driver('take', '--steal', 'sess-1', sid='sess-3', code=4), before,
+                            'driver sess-2 second')
+        self.driver('take', '--steal', sid='sess-3', code=2)
+        self.assertEqual(self.state(), before)
+
+    def test_release_then_post_is_refused(self):
+        before = self.state()
+        self.assert_refused(self.driver('release', sid='sess-2', code=4), before, 'driver sess-1 first')
+        self.assertEqual(self.driver('release').stdout, '')
+        self.assertIsNone(self.state()['driver'])
+        # A release of a free driver changes nothing.
+        self.driver('release', sid='sess-2')
+        self.assertIsNone(self.state()['driver'])
+        self.payload_file.write_text(json.dumps({
+            'review': {'commit_id': HEAD, 'event': 'COMMENT', 'body': 'b', 'comments': [BLOCKER]},
+            'meta': [{'severity': 'blocker'}]}), encoding='utf-8')
+        before = self.state()
+        self.run_pr('post', '--dir', str(self.dir), '--payload', str(self.payload_file), code=4)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+        self.assertEqual(self.state(), before)
+
+    def test_kickoff_prints_the_command_and_the_text(self):
+        (self.tmp / 'handoff').mkdir()
+        (self.tmp / 'handoff' / 'h1.md').write_text('Done: round 1.\n', encoding='utf-8')
+        absolute = str((self.tmp / 'handoff' / 'h1.md').resolve())
+        before = self.state()
+        # The handoff is given relative to the cwd, and the text names it absolute.
+        proc = self.run_pr('kickoff', '--dir', str(self.dir), '--handoff', 'handoff/h1.md', '--mode', 'plan')
+        text = kickoff_text(absolute)
+        self.assertEqual(proc.stdout, f"claude --bg --name 'pr o/r#12 2' --permission-mode plan {shell_quote(text)}\n")
+        # With no --mode, the mode of the hook state, and the name of the transcript.
+        (self.relay_dir / 'monet-relay-sess-1.json').write_text(json.dumps({'permissionMode': 'auto'}),
+                                                                 encoding='utf-8')
+        self.transcript('sess-1', 'first')
+        proc = self.run_pr('kickoff', '--dir', str(self.dir), '--handoff', absolute)
+        text = kickoff_text(absolute, name='first')
+        self.assertEqual(proc.stdout, f"claude --bg --name 'first 2' --permission-mode auto {shell_quote(text)}\n")
+        # A released driver may start the next session too, as the relay releases first.
+        self.edit_state(driver=None)
+        self.run_pr('kickoff', '--dir', str(self.dir), '--handoff', absolute)
+        # While another session drives, there is no next session to start.
+        self.edit_state(driver={'session': 'sess-2', 'name': 'other', 'at': NOW})
+        proc = self.run_pr('kickoff', '--dir', str(self.dir), '--handoff', absolute, code=4)
+        self.assertEqual((proc.stdout, proc.stderr), ('', 'driver sess-2 other\n'))
+        before['driver'] = {'session': 'sess-2', 'name': 'other', 'at': NOW}
+        self.assertEqual(self.state(), before)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+
+    def test_kickoff_needs_the_handoff(self):
+        proc = self.run_pr('kickoff', '--dir', str(self.dir), '--handoff', 'none.md', '--mode', 'plan', code=2)
+        self.assertEqual(proc.stdout, '')
+        self.assertIn('none.md', proc.stderr)
+        self.run_pr('kickoff', '--dir', str(self.dir), '--mode', 'plan', code=2)
+        # No permission mode from any source, and no --mode.
+        handoff = self.tmp / 'h1.md'
+        handoff.write_text('Done.\n', encoding='utf-8')
+        proc = self.run_pr('kickoff', '--dir', str(self.dir), '--handoff', str(handoff), code=2)
+        self.assertEqual((proc.stdout, proc.stderr),
+                         ('', 'relay: no permission mode found for this session, so pass --mode <mode>\n'))
+
+    def test_init_refuses_a_live_state(self):
+        for status in ('reviewing', 'watching', 'waiting-owner', 'approved'):
+            with self.subTest(status=status):
+                self.edit_state(status=status)
+                before = self.state()
+                proc = self.init(code=4)
+                self.assertEqual((proc.stdout, proc.stderr), ('', f'state exists: {status}\n'))
+                self.assertEqual(self.state(), before)
+                self.assertEqual(sorted(p.name for p in self.tmp.glob('state*')), ['state'])
+        self.assertEqual(fakegh.calls(self.tmp), [])
+
+    def test_init_refuses_an_unreadable_state(self):
+        for text in ('{not json', '[]', '{"version": 2}', json.dumps(base_state(status='bogus'))):
+            with self.subTest(text=text):
+                self.state_file.write_text(text, encoding='utf-8')
+                proc = self.init(code=4)
+                self.assertEqual((proc.stdout, proc.stderr), ('', 'state exists: unreadable\n'))
+                self.assertEqual(self.state_file.read_text(encoding='utf-8'), text)
+                self.assertEqual(sorted(p.name for p in self.tmp.glob('state*')), ['state'])
+
+    def test_init_replaces_a_done_state(self):
+        self.edit_state(status='done')
+        old = self.state()
+        self.init()
+        self.assertEqual(json.loads((self.tmp / 'state.20261205T110000Z' / 'state.json').read_text(encoding='utf-8')),
+                         old)
+        state = self.state()
+        self.assertEqual((state['status'], state['driver']['at'], state['rounds']),
+                         ('reviewing', '2026-12-05T11:00:00Z', []))
+
+    def test_init_writes_into_a_dir_with_no_state(self):
+        (self.dir / 'relay.md').write_text('procedure\n', encoding='utf-8')
+        self.state_file.unlink()
+        self.init()
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ['relay.md', 'state.json'])
+        self.assertEqual(sorted(p.name for p in self.tmp.glob('state*')), ['state'])
+        self.assertEqual(self.state()['status'], 'reviewing')
+        # No dir at all: init makes it.
+        shutil.rmtree(self.dir)
+        self.init()
+        self.assertEqual(self.state()['status'], 'reviewing')
+
+    def test_state_without_a_pr_is_refused(self):
+        files = {'text': self.tmp / 'text.txt', 'handoff': self.tmp / 'h1.md'}
+        for f in files.values():
+            f.write_text('ok\n', encoding='utf-8')
+        self.payload_file.write_text(json.dumps({
+            'review': {'commit_id': HEAD, 'event': 'COMMENT', 'body': 'b', 'comments': [BLOCKER]},
+            'meta': [{'severity': 'blocker'}]}), encoding='utf-8')
+        d = str(self.dir)
+        commands = [
+            ['status', '--dir', d],
+            ['set', '--dir', d, '--status', 'watching'],
+            ['thread', 'set', '--dir', d, '--thread', '101', '--status', 'fixed'],
+            ['decide', '--dir', d, '--text-file', str(files['text'])],
+            ['ready', '--dir', d],
+            ['post', '--dir', d, '--payload', str(self.payload_file)],
+            ['reply', '--dir', d, '--thread', '101', '--body-file', str(files['text'])],
+            ['delta-base', '--dir', d, '--clone', str(self.tmp)],
+            ['watch', '--dir', d, '--once'],
+            ['driver', 'show', '--dir', d],
+            ['driver', 'take', '--dir', d],
+            ['driver', 'release', '--dir', d],
+            ['kickoff', '--dir', d, '--handoff', str(files['handoff']), '--mode', 'plan'],
+        ]
+        bad = [None, {}, 'o/r#12', {'owner': 'o', 'repo': 'r'}, {'owner': 'o', 'repo': 'r', 'number': '12'},
+               {'owner': 'o', 'repo': 'r', 'number': 1.5}, {'owner': 5, 'repo': 'r', 'number': 12},
+               {'owner': 'o', 'repo': None, 'number': 12}]
+        for pr in [*bad, 'missing']:
+            state = base_state()
+            if pr == 'missing':
+                del state['pr']
+            else:
+                state['pr'] = pr
+            self.write_state(state)
+            for args in commands:
+                with self.subTest(pr=pr, args=args[:2]):
+                    proc = self.run_pr(*args, code=3)
+                    self.assertEqual((proc.stdout, proc.stderr), ('', f'pr: {self.state_file} has no valid pr\n'))
+                    self.assertEqual(self.state(), state)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+
+
 def git_env():
     """An env for git that reads no config of this machine and needs no identity from it."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
@@ -1662,9 +1930,9 @@ class DeltaBase(unittest.TestCase):
         # A file:// URL makes git use its transport, so the clone gets only the objects that a ref reaches.
         self.git('clone', '-q', self.remote.as_uri(), str(self.clone))
 
-    def delta_base(self, reviewed_head, code=0):
+    def delta_base(self, reviewed_head, code=0, env=None):
         self.state_file.write_text(json.dumps(base_state(reviewed_head=reviewed_head)), encoding='utf-8')
-        env = dict(self.env)
+        env = dict(env or self.env)
         env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': NOW})
         proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir), '--clone', str(self.clone)],
                               capture_output=True, text=True, env=env, timeout=30, check=False)
@@ -1717,6 +1985,37 @@ class DeltaBase(unittest.TestCase):
         # The clone holds the commit through origin/keep, but the PR no longer does.
         self.assertTrue(self.has(reviewed))
         self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
+
+    def test_stale_fetch_head_does_not_change_the_result(self):
+        # A git on PATH that, after each fetch, writes FETCH_HEAD as a second fetch in the clone would:
+        # it names the base, of which the reviewed head is no ancestor.
+        self.do_clone()
+        reviewed = self.commit('reviewed')
+        self.commit('more work')
+        self.push('refs/pull/12/head')
+        bin_dir = self.tmp / 'gitbin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'git'
+        wrapper.write_text('#!/bin/sh\n'
+                           f'{shell_quote(shutil.which("git"))} "$@"\n'
+                           'rc=$?\n'
+                           'case " $* " in\n'
+                           f'  *" fetch "*) printf \'%s\\t\\tstale\\n\' {self.base} '
+                           f'> {shell_quote(str(self.clone / ".git" / "FETCH_HEAD"))} ;;\n'
+                           'esac\n'
+                           'exit $rc\n', encoding='utf-8')
+        wrapper.chmod(0o755)
+        env = dict(self.env)
+        env['PATH'] = str(bin_dir) + os.pathsep + env.get('PATH', '')
+        self.assertEqual(self.delta_base(reviewed, env=env), reviewed + '\n')
+        self.assertEqual(self.git('-C', str(self.clone), 'rev-parse', 'refs/monet/pr-12'),
+                         self.git('-C', str(self.work), 'rev-parse', 'HEAD'))
+        # A second run moves the private ref to the new head, also after a force-push.
+        self.rewrite()
+        self.push('refs/pull/12/head')
+        self.assertEqual(self.delta_base(reviewed, env=env), 'WHOLE\n')
+        self.assertEqual(self.git('-C', str(self.clone), 'rev-parse', 'refs/monet/pr-12'),
+                         self.git('-C', str(self.work), 'rev-parse', 'HEAD'))
 
     def test_no_reviewed_head_gives_whole(self):
         self.do_clone()
