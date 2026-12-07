@@ -68,7 +68,7 @@ When `<pr> status` prints `mode confirm=true`, nothing reaches GitHub before the
 
 ## Reach the owner
 
-Do all of these: set the status and the reason in the state, write the message in the chat, and send a push notification when that tool is available. Set the status with `<pr> set --dir <dir> --status waiting-owner --reason "<reason>"`, except for The end.
+Do all of these: set the status and the reason in the state, write the message in the chat, and send a push notification when that tool is available. Set the status with `<pr> set --dir <dir> --status waiting-owner --reason "<reason>"`, except for The end. In a session that the relay started, also send the message with SendMessage to the session in `origin_session` of the state. That is the session that the owner started, and it shows the message to the owner.
 
 | Case | Reason | Message | The watch |
 |---|---|---|---|
@@ -81,4 +81,4 @@ Do all of these: set the status and the reason in the state, write the message i
 
 ## The end
 
-Run `<pr> set --dir <dir> --status done --reason <merged|closed|expired>`, with the reason that the watch line gave, stop the watch if one runs (with TaskStop), and tell the owner in one line, with a push notification when that tool is available. Start no new watch.
+Run `<pr> set --dir <dir> --status done --reason <merged|closed|expired>`, with the reason that the watch line gave, stop the watch if one runs (with TaskStop), run `node <plugin_root>/hooks/relay-ctl.mjs disarm`, and tell the owner in one line, with a push notification when that tool is available. Start no new watch. `<skill_dir>` is the `skill_dir` value of `<dir>/state.json`, and `<plugin_root>` is two folders above `<skill_dir>`.

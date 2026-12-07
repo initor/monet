@@ -71,7 +71,8 @@ class PrPort(unittest.TestCase):
         step = self.step('Step 11: Follow the PR')
         self.assertIn('When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it.', step)
         self.assertIn('Without Node 22, say that the PR cannot be followed, run '
-                      '`<pr> set --dir <dir> --status done --reason "no node"`, and stop.', step)
+                      '`<pr> set --dir <dir> --status done --reason "no node"`, run '
+                      '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.', step)
         self.assertIn('`<clone>`', step)
         self.assertIn('TaskStop', self.skill.frontmatter['allowed-tools'])
 
@@ -122,7 +123,7 @@ class PrPort(unittest.TestCase):
         self.assertIn('`<dir>` is the output of `<pr> dir --url <pr-url> --data-dir ${user_config.data_dir}`.', args)
 
     def test_voice_loaded_by_skill_tool(self):
-        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill', 'TaskStop'])
+        self.assertEqual(self.skill.frontmatter['allowed-tools'], WRAPPER_TOOLS + ['Skill', 'TaskStop', 'SendMessage'])
         voice = section(self.skill.body, 'Voice')
         self.assertIn('Before drafting in Step 6, load `monet:voice` with the Skill tool, '
                       'with `--no-ste` in the Skill args', voice)
@@ -274,8 +275,84 @@ class PrPort(unittest.TestCase):
     def test_script_paths_resolve(self):
         refs = {path for var, path, _ in skillkit.path_refs(self.text) if var == 'CLAUDE_SKILL_DIR'}
         self.assertIn('scripts/pr.mjs', refs)
+        self.assertIn('reference/relay.md', refs)
         for path in refs:
             self.assertTrue((SKILL / path).is_file(), path)
+        roots = {path for var, path, _ in skillkit.path_refs(self.text) if var == 'CLAUDE_PLUGIN_ROOT'}
+        self.assertEqual(roots, {'hooks/relay-ctl.mjs'})
+        for path in roots:
+            self.assertTrue((REPO / path).is_file(), path)
+
+    def test_resume_section(self):
+        body = self.skill.body
+        self.assertLess(body.index('\n## Resume\n'), body.index('\n## Step 1: Parse PR input\n'))
+        self.assertLess(body.index('\n## Preconditions\n'), body.index('\n## Resume\n'))
+        resume = self.step('Resume')
+        for needle in (
+            '<pr> status --dir <dir>',
+            'If `<pr> status` says that there is no state, or it prints `status done`, go to Step 1.',
+            'If it fails in any other way, the state cannot be read: tell the owner its message, and stop.',
+            '<pr> driver take --dir <dir>',
+            'If the driver is another session that `claude agents --json` shows as running, stop, and tell the '
+            'user its name.',
+            '--steal <session>',
+            '<pr> set --dir <dir> --skill-dir "${CLAUDE_SKILL_DIR}"',
+            'Arm the relay as Step 3 does.',
+            '`<dir>/handoff/`',
+            'read `${CLAUDE_SKILL_DIR}/reference/follow.md`',
+            'start at "When the watch exits" with one `<pr> watch --dir <dir> --once`',
+            'The flags of the first run stay in force.',
+            'If this session already follows another PR, refuse the new URL, and tell the user to start a new '
+            'session for it.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+        # Resume decides on `<pr> status` alone, and never opens a state with init.
+        self.assertNotIn('<pr> init', resume)
+        order = ['<pr> status', '<pr> driver take', '--skill-dir', 'Arm the relay', '<dir>/handoff/',
+                 'reference/follow.md', '--once']
+        places = [resume.index(word) for word in order]
+        self.assertEqual(places, sorted(places))
+
+    def test_resume_names_only_real_commands(self):
+        source = (SKILL / 'scripts' / 'pr.mjs').read_text(encoding='utf-8')
+        table = source.split('const FLAGS = {', 1)[1].split('\n};', 1)[0]
+        flags = {}
+        for verb, values, switches in re.findall(
+                r"^\s*'?([a-z -]+?)'?: \{ values: \[([^\]]*)\], switches: \[([^\]]*)\] \},$", table, re.M):
+            flags[verb] = set(re.findall(r"'([a-z-]+)'", values + switches))
+        text = section(self.skill.body, 'Resume') + ' ' + self.step('Step 3: Clone the PR and open the state')
+        used = re.findall(r'`(<pr> [^`]*)`', text)
+        self.assertTrue(used)
+        for span in used:
+            words = span.split()[1:]
+            verb = ' '.join(words[:2]) if words[0] in ('driver', 'thread') else words[0]
+            with self.subTest(span=span):
+                self.assertIn(verb, flags)
+                self.assertEqual(set(re.findall(r'--([a-z-]+)', span)) - flags[verb], set())
+        ctl = (REPO / 'hooks' / 'relay-ctl.mjs').read_text(encoding='utf-8')
+        self.assertIn('relay-ctl.mjs arm --procedure <abs path>', ctl)
+
+    def test_step_3_arms_the_relay(self):
+        step = self.step('Step 3: Clone the PR and open the state')
+        self.assertIn('cp "${CLAUDE_SKILL_DIR}/reference/relay.md" <dir>/relay.md', step)
+        self.assertIn('node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" arm --procedure <dir>/relay.md', step)
+        self.assertIn('If arming fails, go on, and tell the owner that this review has no relay.', step)
+        self.assertLess(step.index('<pr> init'), step.index('relay-ctl.mjs" arm'))
+
+    def test_init_moves_only_a_done_state_aside(self):
+        step = self.step('Step 3: Clone the PR and open the state')
+        self.assertIn('`init` makes this session the driver of the review. It moves an earlier state dir of this '
+                      'PR aside only when its status is `done`. For any other state it exits 4 with '
+                      '`state exists: <status>`, since Resume handles a live state.', step)
+        self.assertNotIn('it renames an earlier state dir of this PR aside', step)
+
+    def test_step_11_disarms_when_nothing_is_followed(self):
+        step = self.step('Step 11: Follow the PR')
+        self.assertIn('When Step 10 posted nothing, there is nothing to follow: run '
+                      '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.', step)
+        self.assertIn('`<pr> set --dir <dir> --status done --reason "no node"`, run '
+                      '`node "${CLAUDE_PLUGIN_ROOT}/hooks/relay-ctl.mjs" disarm`, and stop.', step)
 
     def test_names_no_other_skill_md(self):
         self.assertEqual(skillkit.skill_md_refs(self.text, 'pr'), [])

@@ -161,11 +161,22 @@ class Follow(unittest.TestCase):
         self.assertRegex(body, r'exit 4, 5, or 7')
         self.assertIn('a denied permission', body)
 
+    def test_reach_the_owner_after_a_relay(self):
+        body = self.section('Reach the owner')
+        self.assertIn('In a session that the relay started, also send the message with SendMessage to the session '
+                      'in `origin_session` of the state.', body)
+
     def test_the_end(self):
         body = self.section('The end')
         self.assertIn('<pr> set --dir <dir> --status done --reason <merged|closed|expired>', body)
         self.assertIn('stop the watch if one runs', body)
         self.assertIn('tell the owner in one line', body)
+
+    def test_the_end_disarms_the_relay(self):
+        body = self.section('The end')
+        self.assertIn('run `node <plugin_root>/hooks/relay-ctl.mjs disarm`', body)
+        self.assertIn('`<plugin_root>` is two folders above `<skill_dir>`', body)
+        self.assertIn('`<skill_dir>` is the `skill_dir` value of `<dir>/state.json`', body)
 
     def test_held_entries_are_added_and_removed(self):
         body = self.section('A later round')
