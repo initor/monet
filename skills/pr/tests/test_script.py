@@ -81,7 +81,46 @@ class StateCommands(unittest.TestCase):
         for url in (URL, URL + '/files', 'http://github.com/o/r/pull/12#issuecomment-5'):
             with self.subTest(url=url):
                 proc = self.run_pr('dir', '--url', url, '--data-dir', '/x/data')
-                self.assertEqual(proc.stdout, '/x/data/pr/o-r-12\n')
+                self.assertEqual(proc.stdout, '/x/data/pr/o/r/12\n')
+
+    def test_dir_keeps_two_prs_apart(self):
+        # Both names gave pr/a-b-c-1 before: the owner, the repo, and the number are three folders now.
+        one = self.run_pr('dir', '--url', 'https://github.com/a-b/c/pull/1', '--data-dir', '/x/data').stdout
+        two = self.run_pr('dir', '--url', 'https://github.com/a/b-c/pull/1', '--data-dir', '/x/data').stdout
+        self.assertEqual((one, two), ('/x/data/pr/a-b/c/1\n', '/x/data/pr/a/b-c/1\n'))
+
+    def test_dir_is_absolute(self):
+        home = os.path.expanduser('~')
+        cases = {
+            '~': os.path.join(home, 'pr', 'o', 'r', '12'),
+            '~/x': os.path.join(home, 'x', 'pr', 'o', 'r', '12'),
+            'rel/data': os.path.join(os.getcwd(), 'rel', 'data', 'pr', 'o', 'r', '12'),
+            '/x/./data/': '/x/data/pr/o/r/12',
+        }
+        for data_dir, want in cases.items():
+            with self.subTest(data_dir=data_dir):
+                proc = self.run_pr('dir', '--url', URL, '--data-dir', data_dir)
+                self.assertEqual(proc.stdout, want + '\n')
+
+    def test_url_names_stay_in_the_pr_folder(self):
+        for url in ('https://github.com/../r/pull/12', 'https://github.com/o/../pull/12',
+                    'https://github.com/./r/pull/12', 'https://github.com/o/./pull/12',
+                    'https://github.com/o/r%2F..%2Fx/pull/12', 'https://github.com/o/r x/pull/12',
+                    'https://github.com/o\\x/r/pull/12'):
+            with self.subTest(url=url):
+                proc = self.run_pr('dir', '--url', url, '--data-dir', '/x/data', code=2)
+                self.assertEqual(proc.stdout, '')
+        self.run_pr('init', '--dir', str(self.dir), '--url', 'https://github.com/o/../pull/12',
+                    '--skill-dir', '/skills/pr', code=2)
+        self.assertFalse(self.dir.exists())
+        # Dots, dashes, and underscores inside a name are fine.
+        proc = self.run_pr('dir', '--url', 'https://github.com/my_org.x/re-po.js/pull/3', '--data-dir', '/x/data')
+        self.assertEqual(proc.stdout, '/x/data/pr/my_org.x/re-po.js/3\n')
+
+    def test_init_makes_the_nested_dir(self):
+        nested = self.tmp / 'data' / 'pr' / 'o' / 'r' / '12'
+        self.run_pr('init', '--dir', str(nested), '--url', URL, '--skill-dir', '/skills/pr')
+        self.assertTrue((nested / 'state.json').is_file())
 
     def test_dir_rejects_a_non_pr_url(self):
         for url in ('https://github.com/o/r/issues/12', 'https://github.com/o/r/pull/x', 'o/r#12', ''):
@@ -483,6 +522,7 @@ class PostCommand(unittest.TestCase):
         proc = self.post(code=7)
         self.assert_refused(proc, before, '--confirmed is missing under --confirm')
         self.assertEqual(fakegh.calls(self.tmp), [])
+        self.routes(comments=self.posted_comments())
         self.post('--confirmed')
         self.assertEqual(len(self.posts()), 1)
 
@@ -710,6 +750,76 @@ class PostCommand(unittest.TestCase):
         self.assertEqual([(r['n'], r['review_id'], r['event']) for r in state['rounds']], [(1, 900, 'COMMENT')])
         self.assertEqual([t['id'] for t in state['threads']], [5001, 5002])
 
+    def test_short_thread_read_records_nothing(self):
+        # A stale read after the POST gives no comment, or fewer than the payload sent.
+        short = {
+            'empty': '[]',
+            'short': json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]),
+        }
+        mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.',
+                 'state': 'COMMENTED', 'submitted_at': NOW, 'html_url': REVIEW_URL}]
+        for name, first_read in short.items():
+            with self.subTest(read=name):
+                self.write_state(self.base_state())
+                for f in self.dir.glob('round-*'):
+                    f.unlink()
+                self.payload()
+                self.routes(reviews=json.dumps(mine), comments=self.posted_comments(),
+                            first=[{'match': 'reviews/900/comments', 'stdout': first_read, 'once': True}])
+                proc = self.post(code=3)
+                n = 0 if name == 'empty' else 1
+                self.assertIn(f'GitHub gave {n} comments of review 900, and the payload has 2', proc.stderr)
+                state = self.state()
+                self.assertEqual([(r['n'], r['review_id']) for r in state['rounds']], [(1, None)])
+                self.assertEqual((state['threads'], state['status'], state['reviewed_head']), ([], 'reviewing', ''))
+                # The next post adopts the review and reads its comments again.
+                proc = self.post(now='2026-12-05T10:02:00Z')
+                self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+                self.assertEqual(len(self.posts()), 1)
+                state = self.state()
+                self.assertEqual([(r['n'], r['review_id']) for r in state['rounds']], [(1, 900)])
+                self.assertEqual([(t['id'], t['severity']) for t in state['threads']],
+                                 [(5001, 'blocker'), (5002, 'nit')])
+
+    def test_approve_with_no_comment_posts(self):
+        self.payload(event='APPROVE', comments=(), severities=(), body='The retry loop is clear.')
+        proc = self.post()
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 APPROVE 0\n')
+        self.assertEqual(self.state()['threads'], [])
+
+    def test_comment_body_with_crlf_keeps_its_severity(self):
+        body = 'this drops the error.\n\n```suggestion\nreturn err\n```\n'
+        self.payload(comments=({'path': 'a.go', 'line': 7, 'side': 'RIGHT', 'body': body}, NIT))
+        back = body.replace('\n', '\r\n').rstrip()
+        self.routes(comments=json.dumps([{'id': 5001, 'path': 'a.go', 'line': 7, 'body': back},
+                                         {'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body'] + '\n'}]))
+        self.post()
+        self.assertEqual([(t['id'], t['severity']) for t in self.state()['threads']],
+                         [(5001, 'blocker'), (5002, 'nit')])
+
+    def test_crashed_round_adopts_a_body_with_crlf(self):
+        self.payload(body='Two notes.\nOne blocks.\n')
+        self.started_round()
+        mine = [{'id': 900, 'user': {'login': 'reviewer'}, 'commit_id': HEAD, 'body': 'Two notes.\r\nOne blocks.',
+                 'state': 'COMMENTED', 'submitted_at': '2026-12-05T09:31:00Z', 'html_url': REVIEW_URL}]
+        self.routes(reviews=json.dumps(mine), comments=self.posted_comments())
+        proc = self.post()
+        self.assertEqual(proc.stdout, f'posted {REVIEW_URL} 900 COMMENT 2\n')
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.state()['rounds'][0]['review_id'], 900)
+
+    def test_thread_of_unknown_severity_holds(self):
+        no_key = thread(102, 'blocker', 'pushed-back')
+        del no_key['severity']
+        self.edit_state(threads=[thread(101, None, 'open'), no_key, thread(103, 'Blocker', 'open'),
+                                 thread(104, None, 'fixed'), thread(105, None, 'accepted')])
+        self.assertEqual(self.ready(), 'hold: thread 101 unknown severity; thread 102 unknown severity; '
+                         'thread 103 unknown severity\n')
+        self.payload(event='APPROVE', comments=(NIT,), severities=('nit',))
+        before = self.state()
+        self.assert_refused(self.post(code=7), before, 'approval held by thread 101 unknown severity; '
+                            'thread 102 unknown severity; thread 103 unknown severity')
+
     def test_retry_with_a_new_body_adopts_the_sent_review(self):
         sent = self.payload()
         self.started_round()
@@ -841,10 +951,10 @@ class PostCommand(unittest.TestCase):
         self.payload(event='APPROVE', comments=(NIT,), severities=('nit',))
         self.routes(comments=json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]))
         self.assertEqual(self.post().stdout, f'posted {REVIEW_URL} 900 APPROVE 1\n')
-        # The skip is for an open suggestion only: a blocker, a pushed-back, or an escalated thread still holds.
+        # The skip is for an open or pushed-back suggestion only: a blocker or an escalated thread still holds.
         cases = {
             'thread 102 blocker open': thread(102, 'blocker', 'open'),
-            'thread 103 suggestion pushed-back': thread(103, 'suggestion', 'pushed-back'),
+            'thread 103 blocker pushed-back': thread(103, 'blocker', 'pushed-back'),
             'thread 104 escalated': thread(104, 'suggestion', 'escalated'),
         }
         for reason, t in cases.items():
@@ -852,6 +962,20 @@ class PostCommand(unittest.TestCase):
                 self.write_state(self.base_state())
                 self.round_threads('APPROVE', thread(101, 'suggestion', 'open'), t)
                 self.assertEqual(self.ready(), f'hold: {reason}\n')
+
+    def test_pushed_back_rider_holds_no_later_approval(self):
+        # The rider got one pushback, and then a push dismissed the approval that carried it.
+        self.round_threads('APPROVE', thread(101, 'suggestion', 'pushed-back'))
+        events = self.dir / 'events.log'
+        events.write_text('DISMISSED 899\n', encoding='utf-8')
+        self.assertEqual(self.ready(), 'ready\n')
+        self.payload(event='APPROVE', comments=(NIT,), severities=('nit',))
+        self.routes(comments=json.dumps([{'id': 5002, 'path': 'b.go', 'line': 9, 'body': NIT['body']}]))
+        self.assertEqual(self.post().stdout, f'posted {REVIEW_URL} 900 APPROVE 1\n')
+        # A pushed-back suggestion of a COMMENT round still holds.
+        self.write_state(self.base_state())
+        self.round_threads('COMMENT', thread(101, 'suggestion', 'pushed-back'))
+        self.assertEqual(self.ready(), 'hold: thread 101 suggestion pushed-back\n')
 
     def test_ready_holds_a_suggestion_of_a_comment_round(self):
         self.round_threads('COMMENT', thread(101, 'suggestion', 'open'))
