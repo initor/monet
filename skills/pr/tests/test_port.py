@@ -542,6 +542,41 @@ class PrPort(unittest.TestCase):
         self.assertLess(resume.index('`<dir>/handoff/`'), resume.index(read))
         self.assertLess(resume.index(read), resume.index('`head none`'))
 
+    def test_an_early_instruction_is_stored_when_the_state_exists(self):
+        step = self.step('Step 3: Clone the PR and open the state')
+        early = ('An instruction that steers this review and that the owner gave with the URL, or before `init` '
+                 'ran, is a decision: right after `init` exits 0, and before Step 4, store it as the section '
+                 'Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md` says, the owner\'s whole '
+                 'message byte for byte, with no `--thread`.')
+        for needle in (
+            early,
+            'From then on, store each such instruction when the owner gives it, also while Steps 3 to 8 run.',
+            'When `init` exits non-zero, store nothing.',
+            'In a run that step 5 of Resume started, `init` does not run, and step 2 of Resume stored the '
+            'instruction already.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, step)
+        self.assertLess(step.index('<pr> init'), step.index(early))
+        self.assertLess(step.index(early), step.index('relay-ctl.mjs" arm'))
+        resume = self.step('Resume')
+        stored = ('Then, when the owner gave an instruction that steers this review with the URL, store it as the '
+                  'section Decisions of the owner of `follow.md` says, before step 5 decides anything. This holds '
+                  'also when no review is recorded as posted, since Step 3 then runs no `init`.')
+        self.assertIn(stored, resume)
+        self.assertLess(resume.index('--origin'), resume.index(stored))
+        self.assertLess(resume.index(stored), resume.index('Arm the relay'))
+        # A session that does not drive stores nothing.
+        for needle in (
+            'A refused URL stores no instruction that came with it: tell the user that it was not stored, and to '
+            'give it with the URL in that new session.',
+            'When this session stops in this step, it stores no instruction that came with the URL: tell the user '
+            'that it was not stored, and that it goes to the session that drives, or, when the relay started that '
+            'session, to the session that the owner started, which forwards it.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, resume)
+
     def test_round_1_reaches_the_owner(self):
         step = self.step('Step 10: Post')
         for needle in (

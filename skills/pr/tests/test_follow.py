@@ -335,8 +335,15 @@ class Follow(unittest.TestCase):
             '`--thread <id>` when it is about one thread.',
             'a condition on approval (for example "do not approve before Friday" or "do not approve this PR"), a '
             'comment to drop or to change, the answer on an unverified blocker, and the answer after a blocked post.',
-            'It holds in round 1 from Step 9 of `SKILL.md` on, in each later round, and for a message that the '
-            'session of the owner forwards (After the handoff of `relay.md`).',
+            'It holds from the moment the state exists: in a fresh review right after `<pr> init` of Step 3 of '
+            '`SKILL.md` exits 0, at a resume from step 2 of Resume in `SKILL.md` on, in each later round, and for a '
+            'message that the session of the owner forwards (After the handoff of `relay.md`).',
+            'An instruction that the owner gives with the URL, or before that moment, is kept and stored at that '
+            'moment, and from then on each one is stored when the owner gives it, also while Steps 3 to 8 run.',
+            # What is not an instruction.
+            'The flags of the command (`--confirm`, `--html`, `--domain`, `--agents`, `--model`) are not '
+            'decisions: `init` records them. Words beside the URL that only ask for the review (for example '
+            '"review this PR") are not a decision.',
             # Rule 2: "post all".
             'A message that says only "post all" is not a decision, and it is not stored. A message that holds '
             '"post all" and another instruction is stored whole. A stored "post all" never posts anything: only a '
@@ -367,6 +374,8 @@ class Follow(unittest.TestCase):
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, body)
+        # An instruction given before Step 9 of round 1 is stored too.
+        self.assertNotIn('from Step 9 of `SKILL.md` on', body)
 
     def test_decisions_are_read_and_can_hold_approval(self):
         body = self.section('A later round')
