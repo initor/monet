@@ -191,7 +191,7 @@ A confirmed blocker stays. A refuted blocker is dropped. A blocker with no verdi
 
 When a dropped repeat or an unverified blocker holds approval and no comment is left to post, post one `COMMENT` review with an empty `comments` list. The body is not the encouraging body. If a repeat holds approval, the body is one or two sentences under the Voice rules: say that the open point already stands on the PR and name where (the thread, or its file and line), so that the author knows what holds approval. If only an unverified blocker holds it, say in one sentence that one point is still being checked and that approval waits for it, and do not describe that finding. For a sampled diff, this body also says that the PR is too large to read whole, and it suggests a split.
 
-**Keep what holds approval.** Each time the payload is built, write each blocker or suggestion that is dropped as a repeat, and each blocker that stays unverified, to `<dir>/held.json` with `python3` and `json.dumps`. A later round reads this file (Step 11), because the script does not know these points and a later session may not remember them. The file is a list of entries `{"kind": "repeat" | "unverified", "severity": "blocker" | "suggestion", "path": "...", "line": 0, "where": "<link of the thread that holds the point, or empty>", "note": "<one line>", "status": "open"}`. With no such point, write an empty list. A nit is never written to the file.
+**Keep what holds approval.** Each time the payload is built, write each blocker or suggestion that is dropped as a repeat, and each blocker that stays unverified, to `<dir>/held.json` with `python3` and `json.dumps`. A later round reads this file (Step 11), because the script does not know these points and a later session may not remember them. The file is a list of entries `{"round": 1, "kind": "repeat" | "unverified", "severity": "blocker" | "suggestion", "path": "...", "line": 0, "where": "<link of the thread that holds the point, or empty>", "note": "<one line>", "status": "open"}`, where `round` is the number of the round that found the point: 1 here, and the number of a later round in Step 11. Building the payload of round `<n>` replaces the entries of round `<n>` and keeps every entry of another round as it is. So a rebuild in the same round (after exit 6, or an edit under `--confirm`) drops a point that is no longer held, and a later round never erases an earlier point. A point that an open entry already holds (the same path and line) is not added a second time. With no file, the first write creates the list. A nit is never written to the file.
 
 | Result | Post |
 |---|---|
@@ -265,9 +265,11 @@ Last, tell the owner in one line, with the review link.
 
 ## Step 11: Follow the PR
 
-When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it. It watches the PR in the background, runs a later round when the author pushes or replies, and approves when nothing holds approval. In that file, `<clone>` is the path of the keyed temp clone of Step 3 (the path that Step 3 sets as `CLONE_DIR`). When Step 10 posted nothing, there is nothing to follow.
+When Step 10 posted nothing, there is nothing to follow.
 
-The watch needs Node 22. Check it with `node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'`. Without Node 22, say that the PR cannot be followed, run `<pr> set --dir <dir> --status done --reason "no node"`, and stop. If that command fails too, tell the owner its message, and stop.
+The watch needs Node 22, so check it first, with `node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'`. Without Node 22, say that the PR cannot be followed, run `<pr> set --dir <dir> --status done --reason "no node"`, and stop. If that command fails too, tell the owner its message, and stop.
+
+When Step 10 posted, read `${CLAUDE_SKILL_DIR}/reference/follow.md` and follow it. It watches the PR in the background, runs a later round when the author pushes or replies, and approves when nothing holds approval. In that file, `<clone>` is the path of the keyed temp clone of Step 3 (the path that Step 3 sets as `CLONE_DIR`).
 
 ## Constraints
 

@@ -9,7 +9,7 @@ HEADINGS = ['Start the watch', 'When the watch exits', 'A later round', 'Pushbac
             'After an approval', 'With --confirm', 'Reach the owner', 'The end']
 # The verbs of pr.mjs: dir, init, status, set, and thread set (Task 4), decide,
 # ready, and post (Task 5), watch (Task 9), reply and delta-base (Task 10).
-VERBS = {'dir', 'init', 'status', 'set', 'thread', 'decide', 'ready', 'post', 'watch', 'reply', 'delta-base'}
+VERBS = {'dir', 'init', 'status', 'set', 'thread set', 'decide', 'ready', 'post', 'watch', 'reply', 'delta-base'}
 LATER_ROUND = ['HEAD', 'REPLY', 'RESOLVED', 'REOPENED', 'REVIEW_REQUESTED', 'DISMISSED', 'DRAFT']
 
 
@@ -43,6 +43,7 @@ class Follow(unittest.TestCase):
         self.assertIn('The end, with `merged`', row('MERGED'))
         self.assertIn('The end, with `closed`', row('CLOSED'))
         self.assertIn('The end, with `expired`', row('DEADLINE'))
+        self.assertIn('Start no new watch', row('DEADLINE'))
         for word in ('EXPIRED', 'PENDING'):
             with self.subTest(word=word):
                 self.assertIn('Start the watch again, and do nothing else.', row(word))
@@ -113,11 +114,16 @@ class Follow(unittest.TestCase):
         self.assertIn('If they are clean and the approval stands, post nothing.', body)
         self.assertIn('After `DISMISSED`, when they are clean, approve again.', body)
         self.assertIn('A confirmed blocker gets a `COMMENT` review.', body)
+        self.assertIn('An `APPROVE` is posted only when `<pr> ready` prints `ready` and no entry of '
+                      '`<dir>/held.json` is open; when it prints `hold:`, the rule of step 5 decides.', body)
+        self.assertNotIn('rides in a new `APPROVE` review.', body)
 
     def test_with_confirm(self):
         body = self.section('With --confirm')
-        self.assertIn('<pr> set --dir <dir> --status waiting-owner --reason "drafts wait for post all"', body)
-        self.assertIn('fold', body)
+        self.assertIn('Show the drafts in the chat as Step 9 does, run '
+                      '`<pr> set --dir <dir> --status waiting-owner --reason "drafts wait for post all"`, '
+                      'start the watch again, and end the turn.', body)
+        self.assertIn('fold its results into the pending drafts', body)
         self.assertIn('Pass `--confirmed` only after "post all"', body)
 
     def test_reach_the_owner(self):
@@ -129,6 +135,7 @@ class Follow(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertIn(case, body)
         self.assertRegex(body, r'exit 4, 5, or 7')
+        self.assertIn('a denied permission', body)
 
     def test_the_end(self):
         body = self.section('The end')
@@ -136,11 +143,47 @@ class Follow(unittest.TestCase):
         self.assertIn('stop the watch if one runs', body)
         self.assertIn('tell the owner in one line', body)
 
+    def test_held_entries_of_other_rounds_are_kept(self):
+        body = self.section('A later round')
+        self.assertIn('Building the payload of round `<round>` replaces the entries of round `<round>` in '
+                      '`<dir>/held.json` and keeps every entry of another round as it is.', body)
+        self.assertIn('A point that an open entry already holds (the same path and line) is not added a second '
+                      'time.', body)
+
+    def test_sampled_delta_is_lasting(self):
+        body = self.section('A later round')
+        self.assertIn('<pr> set --dir <dir> --sampled true', body)
+        self.assertIn('A sampled delta is lasting: from then on the review does not approve, as after a sampled '
+                      'diff in round 1.', body)
+
+    def test_delta_is_limited_to_the_pr(self):
+        body = self.section('A later round')
+        self.assertIn('gh pr diff <number> --name-only', body)
+        self.assertIn('git -C <clone> diff <commit> HEAD -- <files>', body)
+        self.assertIn('Count the lines of this limited delta for the agent count and for the sample limit.', body)
+        self.assertIn('Keep a finding only when its line is also in the PR diff (`gh pr diff <number>`).', body)
+
+    def test_pushback_limit_escalates(self):
+        body = self.section('Pushback and escalation')
+        self.assertIn('Exit 7 with `refused: pushback limit` means that the thread already has its pushback: '
+                      'escalate as the next paragraph says. It is not a blocked post.', body)
+        self.assertIn('except the pushback limit', self.section('A later round'))
+
+    def test_waiting_owner_after_a_post(self):
+        body = self.section('A later round')
+        self.assertIn('A post sets the status to `watching` or `approved` and clears the reason, so while something '
+                      'still waits for the owner, set `waiting-owner` with its reason again.', body)
+
+    def test_reply_on_a_thread_outside_the_pass(self):
+        body = self.section('A later round')
+        self.assertIn('For a `REPLY` line on a nit thread, or on a `fixed` or `accepted` thread, read the reply, and '
+                      'answer a direct question from the author as step 7 says.', body)
+
     def test_no_variable_in_a_reference_file(self):
         self.assertNotIn('${', self.text)
 
     def test_names_only_real_commands(self):
-        used = set(re.findall(r'<pr> ([a-z-]+)', self.text))
+        used = set(re.findall(r'<pr> (thread [a-z-]+|[a-z-]+)', self.text))
         self.assertTrue(used)
         self.assertEqual(used - VERBS, set())
 

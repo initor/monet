@@ -81,6 +81,16 @@ class PrPort(unittest.TestCase):
                       'and each blocker that stays unverified, to `<dir>/held.json` with `python3` and '
                       '`json.dumps`.', step)
         self.assertIn('A nit is never written to the file.', step)
+        self.assertIn('Building the payload of round `<n>` replaces the entries of round `<n>` and keeps every '
+                      'entry of another round as it is.', step)
+        self.assertIn('A point that an open entry already holds (the same path and line) is not added a second '
+                      'time.', step)
+        self.assertIn('"round": 1', step)
+        self.assertNotIn('With no such point, write an empty list.', step)
+
+    def test_step_11_checks_node_first(self):
+        step = self.step('Step 11: Follow the PR')
+        self.assertLess(step.index('Node 22'), step.index('reference/follow.md'))
 
     def test_sampled_note_in_every_body(self):
         step = self.step('Step 8: Choose the event and build the payload')
