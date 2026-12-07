@@ -299,7 +299,8 @@ class PrPort(unittest.TestCase):
         for needle in (
             '<pr> status --dir <dir>',
             'If `<pr> status` says that there is no state, or it prints `status done`, go to Step 1.',
-            'If it fails in any other way, the state cannot be read: tell the owner its message, and stop.',
+            'If it fails in any other way, the state cannot be read: tell the owner its message, and that an '
+            'instruction given with the URL was not stored, and stop.',
             '<pr> driver take --dir <dir>',
             'If the driver is another session that `claude agents --json` shows as running, stop, and tell the '
             'user its name.',
@@ -356,7 +357,7 @@ class PrPort(unittest.TestCase):
         define = ('A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 '
                   'below, until The end of `follow.md` ends the review.')
         self.assertIn(define, resume)
-        self.assertIn('If it already follows this PR, say so, and change nothing.', resume)
+        self.assertIn('If it already follows this PR, say so, and start no new review and no second resume.', resume)
         self.assertLess(resume.index(define), resume.index('If this session already follows another PR'))
 
     def test_resume_refuses_a_second_review(self):
@@ -367,7 +368,7 @@ class PrPort(unittest.TestCase):
         refuse = ('If this session holds a review of another PR, refuse the new URL in the same way, also when '
                   'round 1 of that review did not post, and also when this session handed it off and only '
                   'carries messages ("After the handoff" of `relay.md`).')
-        same = 'If it already follows this PR, say so, and change nothing.'
+        same = 'If it already follows this PR, say so, and start no new review and no second resume.'
         for needle in (hold, refuse, same):
             with self.subTest(needle=needle):
                 self.assertIn(needle, resume)
@@ -550,7 +551,6 @@ class PrPort(unittest.TestCase):
                  'message byte for byte, with no `--thread`.')
         for needle in (
             early,
-            'From then on, store each such instruction when the owner gives it, also while Steps 3 to 8 run.',
             'When `init` exits non-zero, store nothing.',
             'In a run that step 5 of Resume started, `init` does not run, and step 2 of Resume stored the '
             'instruction already.',
@@ -560,22 +560,62 @@ class PrPort(unittest.TestCase):
         self.assertLess(step.index('<pr> init'), step.index(early))
         self.assertLess(step.index(early), step.index('relay-ctl.mjs" arm'))
         resume = self.step('Resume')
-        stored = ('Then, when the owner gave an instruction that steers this review with the URL, store it as the '
-                  'section Decisions of the owner of `follow.md` says, before step 5 decides anything. This holds '
-                  'also when no review is recorded as posted, since Step 3 then runs no `init`.')
+        stored = ('Then, when the owner gave an instruction that steers this review with the URL, or at any time '
+                  'before this step ran, store it as the section Decisions of the owner of `follow.md` says, before '
+                  'step 5 decides anything. This holds also when no review is recorded as posted, since Step 3 then '
+                  'runs no `init`.')
         self.assertIn(stored, resume)
         self.assertLess(resume.index('--origin'), resume.index(stored))
         self.assertLess(resume.index(stored), resume.index('Arm the relay'))
-        # A session that does not drive stores nothing.
-        for needle in (
-            'A refused URL stores no instruction that came with it: tell the user that it was not stored, and to '
-            'give it with the URL in that new session.',
-            'When this session stops in this step, it stores no instruction that came with the URL: tell the user '
-            'that it was not stored, and that it goes to the session that drives, or, when the relay started that '
-            'session, to the session that the owner started, which forwards it.',
-        ):
+        # A session that does not drive stores nothing, and each clause stands in its own step or paragraph.
+        refused = ('A refused URL stores no instruction that came with it: tell the user that it was not stored, '
+                   'and to give it with the URL in that new session.')
+        self.assertIn(refused, resume)
+        self.assertLess(resume.index('also when this session handed it off and only carries messages'),
+                        resume.index(refused))
+        self.assertLess(resume.index(refused), resume.index('Parse the PR URL'))
+        stop = ('When this session stops in this step, it stores no instruction that came with the URL. When this '
+                'session carries messages for this review ("After the handoff" of `relay.md`), it sends the '
+                'instruction now, as that section says. Any other session tells the user that the instruction was '
+                'not stored, and that it goes to the session that drives, or to the session that the owner started '
+                'the review in, which forwards it.')
+        self.assertIn(stop, resume)
+        self.assertLess(resume.index('If that exits 4 too, stop'), resume.index(stop))
+        self.assertLess(resume.index(stop), resume.index('2. Run `<pr> set --dir <dir> --skill-dir'))
+        self.assertNotIn('when the relay started that session, to the session that the owner started', resume)
+
+    def test_an_instruction_with_the_url_of_a_followed_pr(self):
+        resume = self.step('Resume')
+        same = 'If it already follows this PR, say so, and start no new review and no second resume.'
+        needles = (
+            same,
+            'With no instruction beside the URL, change nothing.',
+            'When an instruction came with the URL and `<pr> driver show --dir <dir>` names this session, this '
+            'session drives the review: store the instruction and act on it as the section Decisions of the owner '
+            'of `follow.md` says, also its rule to run a round.',
+            'When this session handed the review off and only carries messages ("After the handoff" of '
+            '`relay.md`), store nothing, and send the instruction word for word to the live session with '
+            'SendMessage, as that section says: the live session stores it.',
+        )
+        for needle in needles:
             with self.subTest(needle=needle):
                 self.assertIn(needle, resume)
+        places = [resume.index(needle) for needle in needles]
+        self.assertEqual(places, sorted(places))
+        self.assertLess(resume.index('A refused URL stores no instruction'), resume.index(same))
+        self.assertLess(places[-1], resume.index('Parse the PR URL'))
+        self.assertNotIn('say so, and change nothing.', resume)
+
+    def test_init_failure_and_later_instructions(self):
+        step = self.step('Step 3: Clone the PR and open the state')
+        for needle in (
+            'If it exits non-zero, report its message, tell the owner that an instruction given with the URL was '
+            'not stored and that the owner gives it again when the review starts, and stop.',
+            'From then on, while this session drives the review, store each such instruction as that section says '
+            'when the owner gives it, also while Steps 3 to 8 run.',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, step)
 
     def test_round_1_reaches_the_owner(self):
         step = self.step('Step 10: Post')

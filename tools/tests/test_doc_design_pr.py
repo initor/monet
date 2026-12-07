@@ -31,8 +31,8 @@ class PrDesign(unittest.TestCase):
             "Each write of a JSON state file by the script is a rename of a temp file. `events.log` is appended. "
             "The skill writes `held.json` and `payload.json` itself, and a `held.json` that cannot be read holds "
             "approval.",
-            'or "do not approve before Friday"). An instruction given with the command is stored as soon as the '
-            'state exists. A message that says only "post all" is not a decision. The decisions are read at a '
+            'or "do not approve before Friday"). The session that drives stores an instruction given with the '
+            'command as soon as it drives the review and the state exists. A message that says only "post all" is not a decision. The decisions are read at a '
             "resume and before each approval, and a decision that forbids approval holds it.",
         ):
             with self.subTest(needle=needle):
