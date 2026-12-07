@@ -36,9 +36,8 @@
 // missing input, and exit 3 means any other failure.
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
+import { RelayError, entries, readJSON, spawnCommand, statePath, transcriptPath } from '../../../hooks/relay-lib.mjs';
 
 const MARKER = 'gang relay kickoff:';
 const WORDS_HEADER = "# The user's words\n\n" +
@@ -47,22 +46,10 @@ const WORDS_HEADER = "# The user's words\n\n" +
 const ENTRY = /^<!-- owner-words uuid=(\S+) /gm;
 const COMMAND = /^\s*<(command-message|command-name)>/;
 const VALUE_FLAGS = ['--out', '--transcript', '--dir', '--slug', '--handoff', '--mode'];
-// Respawn flags that the next session must not reuse: the relay sets its own
-// name and mode, and the next session is a new one, not a resumed one.
-const DROPPED_WITH_VALUE = ['--name', '-n', '--permission-mode', '--session-id', '--resume', '-r'];
-const DROPPED_ALONE = ['--continue', '-c', '--fork-session', '--inherit-permission-mode'];
-const MODEL_ALIASES = ['opus', 'sonnet', 'haiku', 'fable'];
 const USAGE = 'usage: relay.mjs words --out <file> [--transcript <path>]\n' +
   '       relay.mjs prompt --dir <dir> --slug <slug> --handoff <file> [--merge-on-green] [--mode <mode>] ' +
   '[--transcript <path>]\n' +
   '       relay.mjs mute';
-
-class Fail extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-  }
-}
 
 function parseArgs(argv) {
   const [verb, ...rest] = argv;
@@ -74,52 +61,10 @@ function parseArgs(argv) {
     } else if (VALUE_FLAGS.includes(arg) && i + 1 < rest.length) {
       opts[arg.slice(2)] = rest[++i];
     } else {
-      throw new Fail(2, USAGE);
+      throw new RelayError(2, USAGE);
     }
   }
   return { verb, opts };
-}
-
-function sessionId() {
-  const sid = process.env.CLAUDE_CODE_SESSION_ID || '';
-  return sid && !/[/\\]|\.\./.test(sid) ? sid : '';
-}
-
-function statePath() {
-  const sid = sessionId();
-  return sid ? path.join(process.env.CLAUDE_RELAY_STATE_DIR || '/tmp', `monet-relay-${sid}.json`) : '';
-}
-
-function readJSON(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (e) { return {}; }
-}
-
-function transcriptPath(opts) {
-  if (opts.transcript) {
-    if (!fs.existsSync(opts.transcript)) throw new Fail(2, `relay: no transcript at ${opts.transcript}`);
-    return opts.transcript;
-  }
-  const sid = sessionId();
-  const projects = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
-  if (sid && fs.existsSync(projects)) {
-    for (const dir of fs.readdirSync(projects)) {
-      const file = path.join(projects, dir, `${sid}.jsonl`);
-      if (fs.existsSync(file)) return file;
-    }
-  }
-  throw new Fail(2, `relay: no transcript for session ${sid || '(CLAUDE_CODE_SESSION_ID is not set)'} under ${projects}`);
-}
-
-// entries streams the parsed lines of a transcript, so that a large one
-// never sits in memory as a whole.
-async function* entries(file) {
-  const lines = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line) continue;
-    let e;
-    try { e = JSON.parse(line); } catch (err) { continue; }
-    if (e && typeof e === 'object') yield e;
-  }
 }
 
 function textOf(content) {
@@ -144,7 +89,7 @@ function fromUser(e) {
 }
 
 async function words(opts) {
-  if (!opts.out) throw new Fail(2, USAGE);
+  if (!opts.out) throw new RelayError(2, USAGE);
   const file = transcriptPath(opts);
   const old = fs.existsSync(opts.out) ? fs.readFileSync(opts.out, 'utf8') : '';
   const have = new Set([...old.matchAll(ENTRY)].map(m => m[1]));
@@ -167,7 +112,7 @@ async function words(opts) {
     fresh.push({ key, at: e.timestamp || 'unknown', text, supersedes: earlier });
   }
   if (fromHuman === 0 && have.size === 0) {
-    throw new Fail(1, 'relay: no message from the user in the transcript, so it is the wrong transcript or its format changed');
+    throw new RelayError(1, 'relay: no message from the user in the transcript, so it is the wrong transcript or its format changed');
   }
   if (fresh.length) {
     const body = fresh.map(f => `<!-- owner-words uuid=${f.key} at=${f.at}` +
@@ -179,79 +124,28 @@ async function words(opts) {
   return `owner-words: ${fresh.length} new, ${have.size} in ${opts.out}${added}`;
 }
 
-function shellQuote(s) {
-  return `'${String(s).replace(/'/g, "'\\''")}'`;
-}
-
-function token(s) {
-  return /^[A-Za-z0-9._=-]+$/.test(s) ? s : shellQuote(s);
-}
-
-// nextName raises a trailing number by one, or adds " 2".
-function nextName(name) {
-  const m = /^(.*\S) (\d+)$/.exec(name);
-  return m ? `${m[1]} ${Number(m[2]) + 1}` : `${name} 2`;
-}
-
-function flagValue(flags, name) {
-  const i = flags.indexOf(name);
-  if (i >= 0 && i + 1 < flags.length) return flags[i + 1];
-  const joined = flags.find(f => f.startsWith(`${name}=`));
-  return joined ? joined.slice(name.length + 1) : '';
-}
-
-// carriedFlags keeps the respawn flags of the job that the next session
-// needs, such as --model and --plugin-dir.
-function carriedFlags(flags) {
-  const kept = [];
-  for (let i = 0; i < flags.length; i++) {
-    if (DROPPED_WITH_VALUE.includes(flags[i])) { i++; continue; }
-    if (DROPPED_ALONE.includes(flags[i])) continue;
-    if ([...DROPPED_WITH_VALUE, ...DROPPED_ALONE].some(f => flags[i].startsWith(`${f}=`))) continue;
-    kept.push(flags[i]);
-  }
-  return kept;
-}
-
-// modelAlias turns a model id such as claude-opus-5-5 into its alias.
-function modelAlias(id) {
-  return MODEL_ALIASES.find(a => id.includes(`-${a}-`) || id === a) || id;
-}
-
-async function newestFields(file) {
-  const out = {};
-  if (!file) return out;
-  for await (const e of entries(file)) {
-    for (const k of ['agentName', 'customTitle', 'permissionMode']) {
-      if (typeof e[k] === 'string' && e[k]) out[k] = e[k];
-    }
-    const model = e.type === 'assistant' && !e.isSidechain && e.message && e.message.model;
-    if (typeof model === 'string' && model && !model.startsWith('<')) out.model = model;
-  }
-  return out;
-}
-
 async function prompt(opts) {
-  if (!opts.dir || !opts.slug || !opts.handoff) throw new Fail(2, USAGE);
-  if (!fs.existsSync(opts.handoff)) throw new Fail(2, `relay: no handoff at ${opts.handoff}`);
-  const job = process.env.CLAUDE_JOB_DIR ? readJSON(path.join(process.env.CLAUDE_JOB_DIR, 'state.json')) : {};
-  let file = '';
-  try { file = transcriptPath(opts); } catch (e) { if (!(e instanceof Fail)) throw e; }
-  const seen = await newestFields(file);
-  const state = statePath() ? readJSON(statePath()) : {};
-  const flags = Array.isArray(job.respawnFlags) ? job.respawnFlags.map(String) : [];
-  const mode = opts.mode || (typeof state.permissionMode === 'string' && state.permissionMode) ||
-    flagValue(flags, '--permission-mode') || seen.permissionMode || '';
-  if (!mode) throw new Fail(2, 'relay: no permission mode found for this session, so pass --mode <mode>');
+  if (!opts.dir || !opts.slug || !opts.handoff) throw new RelayError(2, USAGE);
+  if (!fs.existsSync(opts.handoff)) throw new RelayError(2, `relay: no handoff at ${opts.handoff}`);
+  const { command } = await spawnCommand({
+    fallbackName: `gang ${opts.slug}`, mode: opts.mode, transcript: opts.transcript,
+    kickoff: ({ name, sid }) => {
+      const head = `${MARKER} run ${opts.slug}, from session ${name} (${sid}).`;
+      const out = writePrompt(opts, head);
+      return `${head}\n\nRead ${out} with the Read tool first, and follow it.`;
+    },
+  });
+  return command;
+}
 
-  const name = (typeof job.name === 'string' && job.name) || seen.agentName || seen.customTitle || `gang ${opts.slug}`;
-  const sid = sessionId() || (typeof job.sessionId === 'string' && job.sessionId) || 'unknown';
+// writePrompt writes the kickoff of the next session beside the handoff, with
+// run/standing.md and run/owner-words.md in it, and returns its path.
+function writePrompt(opts, head) {
   const args = `run --slug ${opts.slug}${opts.mergeOnGreen ? ' --merge-on-green' : ''}`;
-  const kickoff = `${MARKER} run ${opts.slug}, from session ${name} (${sid}).`;
   const read = f => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '');
   const section = (title, intro, body) => `## ${title}\n\n${intro}` +
     (body.trim() ? body.replace(/\n*$/, '\n') : '(none)\n');
-  const text = `${kickoff}\n\n` +
+  const text = `${head}\n\n` +
     'The handoff relay started this session, and the session named above has stopped working. ' +
     `Invoke the monet:gang skill with the arguments \`${args}\`. In that run, follow ` +
     '"Resume in a new session" in the gang reference/coordinator.md. ' +
@@ -264,18 +158,12 @@ async function prompt(opts) {
       read(path.join(opts.dir, 'run', 'owner-words.md')));
   const out = path.resolve(opts.handoff.replace(/\.md$/, '') + '.prompt.txt');
   fs.writeFileSync(out, text);
-
-  const parts = ['claude', '--bg', '--name', shellQuote(nextName(name)), ...carriedFlags(flags).map(token)];
-  if (!flagValue(flags, '--effort') && process.env.CLAUDE_EFFORT) parts.push('--effort', token(process.env.CLAUDE_EFFORT));
-  if (!flagValue(flags, '--model') && seen.model) parts.push('--model', token(modelAlias(seen.model)));
-  parts.push('--permission-mode', token(mode));
-  parts.push(shellQuote(`${kickoff}\n\nRead ${out} with the Read tool first, and follow it.`));
-  return parts.join(' ');
+  return out;
 }
 
 function mute() {
   const file = statePath();
-  if (!file) throw new Fail(2, 'relay: CLAUDE_CODE_SESSION_ID is not set, so this session has no hook state to mute');
+  if (!file) throw new RelayError(2, 'relay: CLAUDE_CODE_SESSION_ID is not set, so this session has no hook state to mute');
   const state = readJSON(file);
   state.muted = true;
   const tmp = `${file}.${process.pid}.tmp`;
@@ -290,10 +178,10 @@ try {
   if (verb === 'words') out = await words(opts);
   else if (verb === 'prompt') out = await prompt(opts);
   else if (verb === 'mute') out = mute();
-  else throw new Fail(2, USAGE);
+  else throw new RelayError(2, USAGE);
   console.log(out);
 } catch (e) {
-  if (e instanceof Fail) {
+  if (e instanceof RelayError) {
     process.stderr.write(`${e.message}\n`);
     process.exit(e.code);
   }
