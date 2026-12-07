@@ -6,7 +6,7 @@
 //                    [--domain <t>] [--agents <n>] [--model <m>]
 //   node pr.mjs status --dir <d>
 //   node pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>]
-//                   [--domain <t>] [--skill-dir <path>]
+//                   [--domain <t>] [--skill-dir <path>] [--reviewed-head <sha>]
 //   node pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]
 //   node pr.mjs decide --dir <d> --text-file <file> [--thread <id>]
 //   node pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]
@@ -60,7 +60,7 @@ const USAGE = [
   'usage: pr.mjs dir --url <pr-url> --data-dir <path>',
   '       pr.mjs init --dir <d> --url <u> --skill-dir <path> [--confirm] [--html] [--domain <t>] [--agents <n>] [--model <m>]',
   '       pr.mjs status --dir <d>',
-  '       pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>] [--domain <t>] [--skill-dir <path>]',
+  '       pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>] [--domain <t>] [--skill-dir <path>] [--reviewed-head <sha>]',
   '       pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]',
   '       pr.mjs decide --dir <d> --text-file <file> [--thread <id>]',
   '       pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]',
@@ -84,7 +84,7 @@ const FLAGS = {
   dir: { values: ['url', 'data-dir'], switches: [] },
   init: { values: ['dir', 'url', 'skill-dir', 'domain', 'agents', 'model'], switches: ['confirm', 'html'] },
   status: { values: ['dir'], switches: [] },
-  set: { values: ['dir', 'status', 'reason', 'sampled', 'domain', 'skill-dir'], switches: [] },
+  set: { values: ['dir', 'status', 'reason', 'sampled', 'domain', 'skill-dir', 'reviewed-head'], switches: [] },
   'thread set': { values: ['dir', 'thread', 'status', 'seen'], switches: [] },
   decide: { values: ['dir', 'text-file', 'thread'], switches: [] },
   ready: { values: ['dir', 'delta-blockers'], switches: ['delta-sampled'] },
@@ -111,6 +111,8 @@ const REVIEW_STATES = { APPROVE: 'APPROVED', COMMENT: 'COMMENTED' };
 const MAX_PUSHBACKS = 1;
 // COMMIT_ID is the form of a reviewed head that delta-base hands to git.
 const COMMIT_ID = /^[0-9a-f]{7,64}$/;
+// FULL_SHA is the form of a head that set --reviewed-head records.
+const FULL_SHA = /^[0-9a-f]{40}$/;
 
 function usageError(message) {
   return new RelayError(2, message ? `pr: ${message}` : USAGE);
@@ -363,7 +365,7 @@ function driverLine(driver) {
 function cmdSet(flags) {
   need(flags, 'dir');
   if (flags.status === undefined && flags.reason !== undefined) throw usageError('--reason needs --status');
-  const names = ['status', 'sampled', 'domain', 'skill-dir'];
+  const names = ['status', 'sampled', 'domain', 'skill-dir', 'reviewed-head'];
   if (!names.some((n) => flags[n] !== undefined)) throw usageError('nothing to set');
   const state = loadState(flags.dir);
   if (flags.status !== undefined) {
@@ -373,6 +375,10 @@ function cmdSet(flags) {
   if (flags.sampled !== undefined) state.sampled = oneOf(flags.sampled, ['true', 'false'], '--sampled') === 'true';
   if (flags.domain !== undefined) state.config.domain = flags.domain;
   if (flags['skill-dir'] !== undefined) state.skill_dir = flags['skill-dir'];
+  if (flags['reviewed-head'] !== undefined) {
+    if (!FULL_SHA.test(flags['reviewed-head'])) throw usageError('--reviewed-head must be 40 lowercase hex characters');
+    state.reviewed_head = flags['reviewed-head'];
+  }
   saveState(flags.dir, state);
   return '';
 }
@@ -424,8 +430,33 @@ function viewPr(state) {
   return view;
 }
 
+// heldReasons lists one reason per entry of <dir>/held.json that holds, in
+// file order. The skill writes that file; the script only reads it. No file
+// (lstat fails with ENOENT) is no reason; anything else there that is not a
+// JSON list, a dangling link too, is one reason. An entry holds unless it is
+// an object whose status is `fixed` or `accepted`. A kind, path, or line that
+// is not a string or a number prints as `?`, and so does each control
+// character in it, so that a reason stays one line.
+function heldReasons(dir) {
+  const file = path.join(path.resolve(dir), 'held.json');
+  try { fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') return []; }
+  let entries;
+  try { entries = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { entries = null; }
+  if (!Array.isArray(entries)) return ['held.json unreadable'];
+  const show = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v).replace(/[\x00-\x1f\x7f]/g, '?') : '?');
+  const reasons = [];
+  entries.forEach((e, i) => {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) reasons.push(`held entry ${i + 1} unreadable`);
+    else if (!['fixed', 'accepted'].includes(e.status)) {
+      reasons.push(`held ${show(e.kind)} ${show(e.path)}:${show(e.line)}`);
+    }
+  });
+  return reasons;
+}
+
 // holdReasons lists each reason that holds approval, in a fixed order. An
-// empty list means the review may approve.
+// empty list means the review may approve. An open suggestion thread of a
+// round that posted an APPROVE rode in that approval, so it holds no later one.
 function holdReasons(state, view, flags) {
   const deltaBlockers = flags['delta-blockers'] === undefined ? 0 : intFlag(flags, 'delta-blockers', 0);
   const reasons = [];
@@ -434,7 +465,9 @@ function holdReasons(state, view, flags) {
   if (deltaBlockers > 0) reasons.push(`delta blockers ${deltaBlockers}`);
   if (view.isDraft) reasons.push('draft');
   if (view.author && view.author.login === state.me) reasons.push('author is me');
+  const approved = (t) => state.rounds.some((r) => r.n === t.round && r.event === 'APPROVE');
   for (const t of state.threads) {
+    if (t.severity === 'suggestion' && t.status === 'open' && approved(t)) continue;
     if (['blocker', 'suggestion'].includes(t.severity) && ['open', 'pushed-back'].includes(t.status)) {
       reasons.push(`thread ${t.id} ${t.severity} ${t.status}`);
     }
@@ -442,6 +475,7 @@ function holdReasons(state, view, flags) {
   for (const t of state.threads) {
     if (t.status === 'escalated') reasons.push(`thread ${t.id} escalated`);
   }
+  reasons.push(...heldReasons(flags.dir));
   return reasons;
 }
 
@@ -1089,11 +1123,12 @@ async function cmdDriverTake(flags) {
 // is allowed; while another session drives, it is exit 4.
 async function cmdKickoff(flags) {
   need(flags, 'dir', 'handoff');
+  const sid = needSession();
   if (flags.mode === '') throw usageError('--mode is empty');
   const handoff = path.resolve(flags.handoff);
   if (!fs.existsSync(handoff)) throw usageError(`no handoff at ${handoff}`);
   const state = loadState(flags.dir);
-  if (state.driver && state.driver.session !== sessionId()) throw new RelayError(4, driverLine(state.driver));
+  if (state.driver && state.driver.session !== sid) throw new RelayError(4, driverLine(state.driver));
   const { owner, repo, number } = state.pr;
   const url = `https://github.com/${owner}/${repo}/pull/${number}`;
   const { command } = await spawnCommand({
