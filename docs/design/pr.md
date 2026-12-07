@@ -105,7 +105,7 @@ The state dir is `${user_config.data_dir}/pr/<owner>/<repo>/<number>/`, with the
 - `watch.json`: the baseline and the pending event lines of the watch.
 - the reply files: the text that each reply sends, and whether it was a pushback.
 - `events.log`: each event line that the watch printed.
-- the decisions of the owner, each stored in `state.json` in the owner's own words at the moment it is made (for example, a ruling on an escalated thread, or "do not approve before Friday"). A message that says only "post all" is not a decision. The decisions are read at a resume and before each approval, and a decision that forbids approval holds it.
+- the decisions of the owner, each stored in `state.json` in the owner's own words at the moment it is made (for example, a ruling on an escalated thread, or "do not approve before Friday"). The session that drives stores an instruction given with the command as soon as it drives the review and the state exists. A message that says only "post all" is not a decision. The decisions are read at a resume and before each approval, and a decision that forbids approval holds it.
 - `handoff/` and `relay.md` for the relay.
 
 Each write of a JSON state file by the script is a rename of a temp file. `events.log` is appended. The skill writes `held.json` and `payload.json` itself, and a `held.json` that cannot be read holds approval.
