@@ -31,7 +31,7 @@ Each `skills/<name>/SKILL.md` is one skill, and a user types it as `/monet:<name
 
 A skill names its own files as `${CLAUDE_SKILL_DIR}/<path>`. `${CLAUDE_SKILL_DIR}` expands to the skill's dir in the installed plugin. A skill names a plain file of another skill as `${CLAUDE_PLUGIN_ROOT}/skills/<other>/<path>`. `${CLAUDE_PLUGIN_ROOT}` expands to the root of the installed plugin.
 
-One skill calls another as `monet:<name>` through the Skill tool. For example, `pr` and `review-local` call `monet:paint` to draw their report. A skill never reads another skill's `SKILL.md` by path, because a raw read does not expand the placeholders in it.
+One skill calls another as `monet:<name>` through the Skill tool. For example, `review-local` calls `monet:paint` to draw its report, and `pr` does so only with `--html`. A skill never reads another skill's `SKILL.md` by path, because a raw read does not expand the placeholders in it.
 
 ## The agent
 
@@ -45,11 +45,11 @@ The plugin ships one output style, `monet:ste-lite`. The file `output-styles/ste
 
 ## The hook
 
-The plugin ships one hook. `hooks/hooks.json` runs `hooks/handoff-relay.js` after each tool use, through the `hooks/run-node.sh` shim that finds `node`. The hook acts only in a project that has `.claude/handoff-relay.json`. When the context of the session reaches the threshold in that file, the hook tells the session to follow the procedure that the file names. `/monet:gang run` writes that file, so that its coordinator hands the run to a new background session. `/monet:source` writes that file in the folder of its Brain session and in `<run>/dev`, so that each session of a run relays itself.
+The plugin ships one hook. `hooks/hooks.json` runs `hooks/handoff-relay.js` after each tool use, through the `hooks/run-node.sh` shim that finds `node`. The hook acts in a project that has `.claude/handoff-relay.json` (the project file), or in a session that has a session config (the next paragraph). When the context of the session reaches the threshold in the config that is in force, the hook tells the session to follow the procedure that this config names. `/monet:gang run` writes the project file, so that its coordinator hands the run to a new background session. `/monet:source` writes the project file in the folder of its Brain session and in `<run>/dev`, so that each session of a run relays itself.
 
 A session can also arm the relay for itself: `hooks/relay-ctl.mjs arm` writes a config for that one session in the hook's state dir, and that config wins over the project file. `/monet:pr` arms the relay for its own session at the start of each review, so a review that lasts for days hands itself to a new background session.
 
-The hook also checks that the relay can fire. When Claude Code compacts the session by itself below the threshold, the `window_tokens` value in that file is too large, and the relay stays silent. The hook then warns once for that compaction, and suggests a smaller value.
+The hook also checks that the relay can fire. When Claude Code compacts the session by itself below the threshold, the `window_tokens` value in the config that is in force (the project file or the session config) is too large, and the relay stays silent. The hook then warns once for that compaction, and suggests a smaller value.
 
 ## userConfig
 

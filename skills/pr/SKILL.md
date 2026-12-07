@@ -1,6 +1,6 @@
 ---
 name: pr
-description: 'Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge. Posts the review with no confirmation: approves when nothing is open, else posts one COMMENT review, then follows the PR and approves when it is ready. With --confirm, it posts only after the user says "post all". For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run''s wave PRs, use gang instead.'
+description: 'Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge: it posts the review with no confirmation and can approve. It approves when nothing is open, else posts one COMMENT review, then follows the PR and approves when it is ready. With --confirm, it posts only after the user says "post all". For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run''s wave PRs, use gang instead.'
 argument-hint: "<pr-url> [--html] [--confirm] [--domain <expertise>] [--agents <N>] [--model <model>]"
 allowed-tools:
   - Read

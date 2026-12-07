@@ -116,7 +116,8 @@ class ArchitectureDoc(unittest.TestCase):
         self.assertSentence(body, r"`\$\{CLAUDE_PLUGIN_ROOT\}` expands to the "
                                   r"root of the installed plugin")
         self.assertSentence(body, r"One skill calls another as `monet:<name>`")
-        self.assertSentence(body, r"`pr` and `review-local` call `monet:paint`")
+        self.assertSentence(body, r"`review-local` calls `monet:paint` to draw its report, and "
+                                  r"`pr` does so only with `--html`")
 
     def test_agent_section(self):
         body = section(doc_text(), "agent")
@@ -188,8 +189,8 @@ class ArchitectureDoc(unittest.TestCase):
 
     def test_hook_names_both_writers(self):
         body = section(doc_text(), "hook")
-        self.assertSentence(body, r"`/monet:gang run` writes that file")
-        self.assertSentence(body, r"^`/monet:source` writes that file in the folder of "
+        self.assertSentence(body, r"`/monet:gang run` writes the project file")
+        self.assertSentence(body, r"^`/monet:source` writes the project file in the folder of "
                                   r"its Brain session and in `<run>/dev`, so that each "
                                   r"session of a run relays itself\.$")
 
@@ -199,6 +200,16 @@ class ArchitectureDoc(unittest.TestCase):
                                   r"`hooks/relay-ctl\.mjs arm` writes a config for that one "
                                   r"session in the hook's state dir, and that config wins "
                                   r"over the project file\.$")
+
+    def test_hook_acts_on_either_config(self):
+        body = section(doc_text(), "hook")
+        self.assertSentence(body, r"^The hook acts in a project that has `\.claude/handoff-relay\.json` "
+                                  r"\(the project file\), or in a session that has a session config "
+                                  r"\(the next paragraph\)\.$")
+        self.assertSentence(body, r"in the config that is in force \(the project file or the "
+                                  r"session config\)")
+        self.assertNotIn("acts only in a project", body)
+        self.assertNotIn("in that file", body)
 
     def test_hook_names_the_pr_skill(self):
         body = section(doc_text(), "hook")

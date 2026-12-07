@@ -96,15 +96,19 @@ The owner picked A as the default, with a flag that requires the owner's go. Thi
 
 ### 5.2 State on disk
 
-The state dir is `${user_config.data_dir}/pr/<owner>-<repo>-<number>/`, with the standard fallback sentence. It holds:
+The state dir is `${user_config.data_dir}/pr/<owner>/<repo>/<number>/`, with the standard fallback sentence. The owner, the repo, and the number are three folders, so that two PRs never share one. It holds:
 
-- `state.json`: the PR (owner, repo, number, author), `me` (the login from `gh api user`), the mode and flags, the driver (`session`, `name`, `at`, or null), a status (`reviewing`, `watching`, `waiting-owner`, `approved`, `done`), the last reviewed head, whether the diff was sampled, the deadline, the rounds (head, review id, event, time), and the threads. A thread has the id of its root comment, path, line, severity, a status (`open`, `fixed`, `accepted`, `pushed-back`, `escalated`), the last reply seen, and the pushback count.
-- `round-<n>.json`: the payload of each review posted.
+- `state.json`: the PR (owner, repo, number, author), `me` (the login from `gh api user`), the mode and flags, the driver (`session`, `name`, `at`, or null), the session that the owner started (`origin_session`), a status (`reviewing`, `watching`, `waiting-owner`, `approved`, `done`), the last reviewed head, whether the diff was sampled, the deadline, the rounds (head, review id, event, time), and the threads. A thread has the id of its root comment, path, line, severity, a status (`open`, `fixed`, `accepted`, `pushed-back`, `escalated`), the last reply seen, and the pushback count.
+- `round-<n>.json`: the payload of each review posted, and `round-<n>.review.json`: the review that the round sends to GitHub.
+- `payload.json`: the payload that the skill builds for the next post.
+- `held.json`: the points that hold approval and are not posted (a repeat of a point that the PR already holds, or an unverified blocker).
+- `watch.json`: the baseline and the pending event lines of the watch.
+- the reply files: the text that each reply sends, and whether it was a pushback.
 - `events.log`: each event line that the watch printed.
-- the decisions of the owner, each stored in `state.json` in the owner's own words at the moment it is made (for example, a ruling on an escalated thread, or "do not approve before Friday");
+- the decisions of the owner, each stored in `state.json` in the owner's own words at the moment it is made (for example, a ruling on an escalated thread, or "do not approve before Friday"). A message that says only "post all" is not a decision. The decisions are read at a resume and before each approval, and a decision that forbids approval holds it.
 - `handoff/` and `relay.md` for the relay.
 
-Each write is a rename of a temp file.
+Each write of a JSON state file by the script is a rename of a temp file. `events.log` is appended. The skill writes `held.json` and `payload.json` itself, and a `held.json` that cannot be read holds approval.
 
 **The checkout.** Every round works in the keyed temp clone of Step 3, and clones again when it is gone. The skill never runs `gh pr checkout` in the owner's working tree, also when the cwd is the PR's repo. A session that watches for days must not switch branches in a checkout that the owner uses.
 
@@ -129,6 +133,8 @@ What the skill posts:
 | Nits only | `APPROVE` that carries the nits, with the encouraging body |
 | A blocker or a suggestion | One `COMMENT` review with every comment |
 | Any result, when approval is not allowed (below) | One `COMMENT` review, never `APPROVE` |
+
+A blocker or a suggestion that is not posted because the PR already holds it, and an unverified blocker, still give `COMMENT`, never `APPROVE`.
 
 Approval is not allowed when the diff was sampled, when the PR is a draft, or when the PR author is `me`. For a sampled diff, the review body says that the PR is too large to read whole and suggests a split, as the Constraints say today. A draft can be approved in a later round, once it is marked ready.
 
@@ -162,7 +168,7 @@ Rules:
 
 When the events settle:
 
-1. Check out the new head. The delta is the diff from the last reviewed head. After a force-push that removed that head, the delta is the whole diff.
+1. Check out the new head. The delta is the diff from the last reviewed head. After a force-push that removed that head, the delta is the whole diff. A delta of more than 2000 lines is sampled, and from then on the review does not approve.
 2. **Thread pass.** For each open thread: `fixed` when the new code handles it, checked on the new head; `accepted` when the author gave a reason that holds; otherwise it stays open. For a blocker thread, a second agent checks a `fixed` or `accepted` verdict with only the thread and the code. If it disagrees or gives no verdict, the thread stays open. A wrong "fixed" on a blocker leads to a wrong approval, which is worse than a wrong comment.
 3. **Delta pass.** Review the delta on the same three dimensions, with one agent per about 400 changed lines, at most the agent count. Keep only blockers and suggestions on lines in the delta. A new blocker gets the blocker check of 5.3.
 4. Decide and post (below). Update the state. Tell the owner in one line.
@@ -178,7 +184,7 @@ Nits never hold approval. A new suggestion on the delta does not hold approval e
 
 When approval does not hold, the skill posts what is new: one `COMMENT` review with the new findings, if any, and a reply on a thread only for a pushback or to answer a direct question from the author. A fixed thread gets no reply.
 
-**Pushback.** When the author's reason does not hold, the skill replies once on that thread with the specific concern that remains. If the author disagrees again, the thread becomes `escalated`: the skill posts nothing more there, and gives the owner the thread link and both positions. The owner then says accept, hold, or the words to post.
+**Pushback.** When the author's reason does not hold, the skill replies once on that thread with the specific concern that remains. If the author disagrees again, the thread becomes `escalated`: the skill posts nothing more there, and gives the owner the thread link and both positions. The owner then says accept, hold, or the words to post. After the owner accepts an escalated thread, a whole later round runs before any approval.
 
 **After approval.** The watch goes on until the PR is merged or closed, or the deadline passes. New commits get a delta pass. If they are clean and the approval still stands, the skill posts nothing. If the approval was dismissed and they are clean, it approves again. A confirmed blocker gets a `COMMENT` review.
 
@@ -199,6 +205,8 @@ Nothing reaches GitHub before the owner says "post all", in round 1 and in each 
 - status `done`: start a fresh review, and keep the old state dir under a dated name;
 - the driver is a live session other than this one (`claude agents --json`): refuse, and name it;
 - otherwise: take the driver, arm the relay, read the state and the newest handoff, catch up on what GitHub shows since the last event, and start the watch.
+
+"Catch up" is one later round after one `watch --once`. A state with no review recorded as posted runs round 1 again, and the post adopts a review that an earlier run sent.
 
 **No double post.** A round records its payload before the post and the review id after it. On resume, a round with a payload and no id first looks on GitHub for a review by `me` at that commit, submitted after the round began, and adopts its id rather than post again. Replies use the same rule.
 
@@ -227,10 +235,12 @@ The session must reach the owner for an escalated thread, an unverified blocker,
 2. It writes the message in its own chat, and after a relay it also sends it to the session that the owner started, which shows it to the owner (5.8 step 8).
 3. It sends a push notification when the harness has that tool. When it does not, steps 1 and 2 are the channel.
 
+`origin_session` is the session that the owner started. `set --origin` sets it when the owner resumes a review in a session. Round 1 and a failed relay reach the owner the same way.
+
 ### 5.10 Files
 
 - `skills/pr/SKILL.md`: the command, round 1, the post, and the start of the watch. Its frontmatter, Overview, Common mistakes, Step 3, and Constraints change to match.
-- `skills/pr/reference/follow.md`: the watch, a later round, `--confirm` in a later round, resume. A resumed session reads this file and not the round 1 steps.
+- `skills/pr/reference/follow.md`: the watch, a later round, `--confirm` in a later round, resume. A resumed session reads this file and not the round 1 steps, except when no review is recorded as posted: then it runs round 1 again (5.7).
 - `skills/pr/reference/relay.md`: the procedure of 5.8.
 - `skills/pr/scripts/`: the watch, the state and driver commands, and the kickoff command. Node 22, with `gh`.
 - `skills/pr/tests/test_port.py`: the pins of section 3 change with the text.

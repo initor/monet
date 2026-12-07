@@ -65,7 +65,15 @@ class PrPort(unittest.TestCase):
     def test_description_names_the_follow(self):
         desc = self.skill.frontmatter['description']
         self.assertIn('else posts one COMMENT review, then follows the PR and approves when it is ready.', desc)
-        self.assertEqual(len(desc), 460)
+        self.assertEqual(len(desc), 482)
+
+    def test_catalog_row_says_it_posts_and_approves(self):
+        # The README catalog shows the first sentence of the description.
+        import catalog
+        first = catalog.first_sentence(self.skill.frontmatter['description'])
+        self.assertTrue(first.endswith(': it posts the review with no confirmation and can approve.'), first)
+        readme = (REPO / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('| `/monet:pr` | ' + first + ' |', readme)
 
     def test_step_11_reads_follow(self):
         step = self.step('Step 11: Follow the PR')
