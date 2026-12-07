@@ -1836,6 +1836,46 @@ class DriverCommands(unittest.TestCase):
         self.init()
         self.assertEqual(self.state()['status'], 'reviewing')
 
+    def test_state_without_a_pr_is_refused(self):
+        files = {'text': self.tmp / 'text.txt', 'handoff': self.tmp / 'h1.md'}
+        for f in files.values():
+            f.write_text('ok\n', encoding='utf-8')
+        self.payload_file.write_text(json.dumps({
+            'review': {'commit_id': HEAD, 'event': 'COMMENT', 'body': 'b', 'comments': [BLOCKER]},
+            'meta': [{'severity': 'blocker'}]}), encoding='utf-8')
+        d = str(self.dir)
+        commands = [
+            ['status', '--dir', d],
+            ['set', '--dir', d, '--status', 'watching'],
+            ['thread', 'set', '--dir', d, '--thread', '101', '--status', 'fixed'],
+            ['decide', '--dir', d, '--text-file', str(files['text'])],
+            ['ready', '--dir', d],
+            ['post', '--dir', d, '--payload', str(self.payload_file)],
+            ['reply', '--dir', d, '--thread', '101', '--body-file', str(files['text'])],
+            ['delta-base', '--dir', d, '--clone', str(self.tmp)],
+            ['watch', '--dir', d, '--once'],
+            ['driver', 'show', '--dir', d],
+            ['driver', 'take', '--dir', d],
+            ['driver', 'release', '--dir', d],
+            ['kickoff', '--dir', d, '--handoff', str(files['handoff']), '--mode', 'plan'],
+        ]
+        bad = [None, {}, 'o/r#12', {'owner': 'o', 'repo': 'r'}, {'owner': 'o', 'repo': 'r', 'number': '12'},
+               {'owner': 'o', 'repo': 'r', 'number': 1.5}, {'owner': 5, 'repo': 'r', 'number': 12},
+               {'owner': 'o', 'repo': None, 'number': 12}]
+        for pr in [*bad, 'missing']:
+            state = base_state()
+            if pr == 'missing':
+                del state['pr']
+            else:
+                state['pr'] = pr
+            self.write_state(state)
+            for args in commands:
+                with self.subTest(pr=pr, args=args[:2]):
+                    proc = self.run_pr(*args, code=3)
+                    self.assertEqual((proc.stdout, proc.stderr), ('', f'pr: {self.state_file} has no valid pr\n'))
+                    self.assertEqual(self.state(), state)
+        self.assertEqual(fakegh.calls(self.tmp), [])
+
 
 def git_env():
     """An env for git that reads no config of this machine and needs no identity from it."""
@@ -1890,9 +1930,9 @@ class DeltaBase(unittest.TestCase):
         # A file:// URL makes git use its transport, so the clone gets only the objects that a ref reaches.
         self.git('clone', '-q', self.remote.as_uri(), str(self.clone))
 
-    def delta_base(self, reviewed_head, code=0):
+    def delta_base(self, reviewed_head, code=0, env=None):
         self.state_file.write_text(json.dumps(base_state(reviewed_head=reviewed_head)), encoding='utf-8')
-        env = dict(self.env)
+        env = dict(env or self.env)
         env.update({'CLAUDE_CODE_SESSION_ID': 'sess-1', 'MONET_PR_NOW': NOW})
         proc = subprocess.run([NODE, str(SCRIPT), 'delta-base', '--dir', str(self.dir), '--clone', str(self.clone)],
                               capture_output=True, text=True, env=env, timeout=30, check=False)
@@ -1945,6 +1985,37 @@ class DeltaBase(unittest.TestCase):
         # The clone holds the commit through origin/keep, but the PR no longer does.
         self.assertTrue(self.has(reviewed))
         self.assertEqual(self.delta_base(reviewed), 'WHOLE\n')
+
+    def test_stale_fetch_head_does_not_change_the_result(self):
+        # A git on PATH that, after each fetch, writes FETCH_HEAD as a second fetch in the clone would:
+        # it names the base, of which the reviewed head is no ancestor.
+        self.do_clone()
+        reviewed = self.commit('reviewed')
+        self.commit('more work')
+        self.push('refs/pull/12/head')
+        bin_dir = self.tmp / 'gitbin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'git'
+        wrapper.write_text('#!/bin/sh\n'
+                           f'{shell_quote(shutil.which("git"))} "$@"\n'
+                           'rc=$?\n'
+                           'case " $* " in\n'
+                           f'  *" fetch "*) printf \'%s\\t\\tstale\\n\' {self.base} '
+                           f'> {shell_quote(str(self.clone / ".git" / "FETCH_HEAD"))} ;;\n'
+                           'esac\n'
+                           'exit $rc\n', encoding='utf-8')
+        wrapper.chmod(0o755)
+        env = dict(self.env)
+        env['PATH'] = str(bin_dir) + os.pathsep + env.get('PATH', '')
+        self.assertEqual(self.delta_base(reviewed, env=env), reviewed + '\n')
+        self.assertEqual(self.git('-C', str(self.clone), 'rev-parse', 'refs/monet/pr-12'),
+                         self.git('-C', str(self.work), 'rev-parse', 'HEAD'))
+        # A second run moves the private ref to the new head, also after a force-push.
+        self.rewrite()
+        self.push('refs/pull/12/head')
+        self.assertEqual(self.delta_base(reviewed, env=env), 'WHOLE\n')
+        self.assertEqual(self.git('-C', str(self.clone), 'rev-parse', 'refs/monet/pr-12'),
+                         self.git('-C', str(self.work), 'rev-parse', 'HEAD'))
 
     def test_no_reviewed_head_gives_whole(self):
         self.do_clone()

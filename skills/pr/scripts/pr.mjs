@@ -224,7 +224,8 @@ function stateFile(dir) {
 }
 
 // loadState returns the state in <dir>, or throws: exit 2 when there is no
-// state file, exit 3 when it is not a version 1 state.
+// state file, exit 3 when it is not a version 1 state or names no PR (an
+// object with a string owner and repo, and a whole number of 1 or more).
 function loadState(dir) {
   const file = stateFile(dir);
   if (!fs.existsSync(file)) throw usageError(`no state at ${file}`);
@@ -233,6 +234,10 @@ function loadState(dir) {
   if (!plain || state.version !== 1 || ARRAYS.some((k) => !Array.isArray(state[k]))) {
     throw new RelayError(3, `pr: ${file} is not a version 1 state`);
   }
+  const { pr } = state;
+  const named = pr && typeof pr === 'object' && !Array.isArray(pr) && typeof pr.owner === 'string'
+    && typeof pr.repo === 'string' && Number.isSafeInteger(pr.number) && pr.number > 0;
+  if (!named) throw new RelayError(3, `pr: ${file} has no valid pr`);
   return state;
 }
 
@@ -769,7 +774,9 @@ function cmdReply(flags) {
 // head when, after a fetch, the clone has it and it is an ancestor of the
 // current head of the PR (the ref refs/pull/<n>/head of origin), else WHOLE
 // (nothing was reviewed yet, or a force-push removed the reviewed head). The
-// PR head comes from the remote, not from the checkout of the clone. An empty
+// PR head comes from the remote, not from the checkout of the clone: it is
+// fetched into the private ref refs/monet/pr-<n> and read from there, as a
+// second fetch in the clone can overwrite the shared FETCH_HEAD. An empty
 // reviewed head prints WHOLE with no fetch.
 function cmdDeltaBase(flags) {
   need(flags, 'dir', 'clone');
@@ -787,11 +794,12 @@ function cmdDeltaBase(flags) {
     return new RelayError(3, `pr: git -C ${flags.clone} ${what} failed: ${why}`);
   };
   const prRef = `refs/pull/${state.pr.number}/head`;
+  const localRef = `refs/monet/pr-${state.pr.number}`;
   let prHead;
   try {
     git(['fetch', 'origin']);
-    git(['fetch', 'origin', prRef]);
-    prHead = git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}']).trim();
+    git(['fetch', 'origin', `+${prRef}:${localRef}`]);
+    prHead = git(['rev-parse', '--verify', `${localRef}^{commit}`]).trim();
   } catch (e) { throw failed(`fetch origin ${prRef}`, e); }
   try { git(['cat-file', '-e', `${head}^{commit}`]); } catch (e) { return 'WHOLE'; }
   try { git(['merge-base', '--is-ancestor', head, prHead]); } catch (e) {
