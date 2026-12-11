@@ -208,7 +208,7 @@ class Developer(unittest.TestCase):
 
     def test_developer_md_pilot(self):
         pilot = section(read("reference/developer.md"), "Pilot")
-        for want in ("pwd -P", "decision add"):
+        for want in ("pwd -P", "Read one file of `<home>`", "`<run>/dev-settings.json`", "decision add"):
             with self.subTest(want=want):
                 self.assertIn(want, pilot)
 
@@ -284,7 +284,7 @@ class Kickoff(unittest.TestCase):
     def test_kickoff_md_preflight(self):
         text = read("reference/kickoff.md")
         for heading, wants in (("Preflight", ("gh auth status", "[source <slug>] Page ready.", "in one list", "FAIL")),
-                               ("Pilot", ("pwd -P", "10 minutes", "accept-edits"))):
+                               ("Pilot", ("pwd -P", "10 minutes", "accept-edits", "`<run>/dev-settings.json`", "It carries no allow rule"))):
             for want in wants:
                 with self.subTest(heading=heading, want=want):
                     self.assertIn(want, section(text, heading))

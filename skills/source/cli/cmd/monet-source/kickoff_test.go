@@ -32,14 +32,14 @@ func TestDevKickoff(t *testing.T) {
 }
 
 func TestDevStartCommand(t *testing.T) {
-	want := "(cd '/r/demo/dev' && claude --bg --name 'source demo dev' --effort medium --permission-mode acceptEdits " +
+	want := "(cd '/r/demo/dev' && claude --bg --name 'source demo dev' --settings '/r/demo/dev-settings.json' --effort medium --permission-mode acceptEdits " +
 		"'source relay kickoff: developer of run demo. Read /r/demo/handoff/dev-x.md with the Read tool first, and follow it.')"
-	if got := devStartCommand("demo", "/r/demo", "/r/demo/handoff/dev-x.md"); got != want {
+	if got := devStartCommand("demo", "/r/demo", "/r/demo/dev-settings.json", "/r/demo/handoff/dev-x.md"); got != want {
 		t.Fatalf("devStartCommand:\ngot  %q\nwant %q", got, want)
 	}
-	want = `(cd '/r/it'\''s/dev' && claude --bg --name 'source o'\''k dev' --effort medium --permission-mode acceptEdits ` +
+	want = `(cd '/r/it'\''s/dev' && claude --bg --name 'source o'\''k dev' --settings '/s'\''x' --effort medium --permission-mode acceptEdits ` +
 		`'source relay kickoff: developer of run o'\''k. Read /k'\''x with the Read tool first, and follow it.')`
-	if got := devStartCommand("o'k", "/r/it's", "/k'x"); got != want {
+	if got := devStartCommand("o'k", "/r/it's", "/s'x", "/k'x"); got != want {
 		t.Fatalf("devStartCommand with quotes:\ngot  %q\nwant %q", got, want)
 	}
 }

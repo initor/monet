@@ -107,7 +107,9 @@ const relayPromptUsage = "usage: monet-source relay prompt --role brain|dev --ha
 
 // relayPrompt renews the lease of the role, writes the relay kickoff beside
 // the handoff, and prints the claude --bg command of the next session of the
-// role (R21, R24, R25). It runs nothing and emits no event.
+// role (R21, R24, R25). For the developer it writes the settings of the session
+// again (writeDevSettings), so the next session gets the rules that the project
+// at <home> holds now. It runs nothing and emits no event.
 func relayPrompt(c *Ctx, args []string) error {
 	fs := newFlagSet("relay prompt")
 	role, handoff, holder := fs.String("role", "", ""), fs.String("handoff", "", ""), fs.String("holder", "", "")
@@ -133,7 +135,11 @@ func relayPrompt(c *Ctx, args []string) error {
 	in := relaySources(*mode, *tr)
 	words, folder := carriedFlags(in.Flags), filepath.Join(c.Run, "dev")
 	if *role == "dev" {
-		words = append(withoutFlag(words, "--effort"), "--effort", "medium")
+		settings, err := writeDevSettings("relay prompt", c.Run)
+		if err != nil {
+			return err
+		}
+		words = append(withoutFlag(withoutFlag(words, "--effort"), "--settings"), "--effort", "medium", "--settings", settings)
 	} else if in.Mode == "" {
 		return exit.New(exit.Refused, "relay prompt: no permission mode found for this session, so pass --mode <mode>")
 	} else if folder, err = runHome(c.Run); err != nil {

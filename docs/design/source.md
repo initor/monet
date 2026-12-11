@@ -113,7 +113,7 @@ The owner made these decisions on 2026-10-31 and 2026-11-01. This text writes "t
 
 D11 says that the Brain session talks with the owner only at the kickoff. Walls (D17 to D19), decision items (D20), and delivery (D7) are the only exceptions.
 
-Each session starts in its own folder, so each one has its own `.claude/handoff-relay.json` (call 1). The Brain session runs in `<home>`, the folder where the owner starts the kickoff, and `<run>` is `<home>/.planning/source/<slug>/`. The developer runs in `<run>/dev/`. When code lands on main (step 2), `<run>/dev/` is a linked worktree of the target repo, because gang runs only at a repo root. The pilot proves that the developer session reads its own relay config. When `<home>` is a repo, the local exclude file keeps `<run>` and the relay config out of git (call 2).
+Each session starts in its own folder, so each one has its own `.claude/handoff-relay.json` (call 1). The Brain session runs in `<home>`, the folder where the owner starts the kickoff, and `<run>` is `<home>/.planning/source/<slug>/`. The developer runs in `<run>/dev/`. When code lands on main (step 2), `<run>/dev/` is a linked worktree of the target repo, because gang runs only at a repo root. The pilot proves that the developer session reads its own relay config. A session reads `.claude/settings.json` only in the folder where it starts, so the developer session has neither the files of `<home>` nor its permission rules by itself. `dev start` and the developer relay write `<run>/dev-settings.json`, and the start command names it with `--settings`. The file gives the working directories of the project at `<home>`, and the deny and ask rules of its two settings files, with each path made absolute. It carries no allow rule, so a path outside these folders needs approval as before. When `<home>` is a repo, the local exclude file keeps `<run>` and the relay config out of git (call 2).
 
 ### 5.2 Kickoff
 
@@ -291,7 +291,7 @@ It imports no gang code (D27). It follows the patterns of gang: one file per com
 |---|---|---|
 | `init`, `preflight`, `lock` | Brain | Makes `<run>`, takes `brain`, writes the Brain relay config, checks the preflight, and keeps the leases |
 | `charter lint`, `render`, `seal`, `amend`, `persona set` | Brain | Checks the charter, renders `charter.md`, seals or amends the charter with the words of the owner, and stores each persona brief |
-| `dev start` | Brain | Makes `dev/`, writes the developer kickoff, and prints the command that starts the session |
+| `dev start` | Brain | Makes `dev/`, writes the developer settings and the developer kickoff, and prints the command that starts the session |
 | `dev hello`, `takeover`, `beat`, `handover` | Developer | Takes, takes over, or renews `dev`, and moves the relay config around a gang run (step 2) |
 | `submit`, `respond`, `decision add`, `ship wait` | Developer | Freezes a version, answers findings, logs a run decision, or holds a landing until it may ship (step 2) |
 | `round open`, `round close`, `phase`, `accept`, `deliver` | Brain | Runs a round, moves between phases, runs the final acceptance check, and checks done |

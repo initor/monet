@@ -28,11 +28,13 @@ func devKickoff(slug, run, skill string) string {
 }
 
 // devStartCommand returns the claude --bg command that starts the developer
-// in <run>/dev on the kickoff at kickoffPath (R6).
-func devStartCommand(slug, run, kickoffPath string) string {
+// in <run>/dev on the kickoff at kickoffPath (R6). The session keeps its own
+// folder, and the file at settings gives it the workspace and the
+// restrictions of the project at <home> (writeDevSettings).
+func devStartCommand(slug, run, settings, kickoffPath string) string {
 	msg := devKickoffLine(slug) + ". Read " + kickoffPath + " with the Read tool first, and follow it."
 	return "(cd " + shellQuote(run+"/dev") + " && claude --bg --name " + shellQuote("source "+slug+" dev") +
-		" --effort medium --permission-mode acceptEdits " + shellQuote(msg) + ")"
+		" --settings " + shellQuote(settings) + " --effort medium --permission-mode acceptEdits " + shellQuote(msg) + ")"
 }
 
 // relayKickoffLine is the first line of the kickoff of a relayed role of run
