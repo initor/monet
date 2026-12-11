@@ -82,7 +82,8 @@ The engine writes `<run>/personas/<id>.md` with its hash. Every check of one per
 
 The Brain starts the developer while the owner is present. This session runs in accept-edits mode.
 
-1. Run `<run>/bin/monet-source dev start --holder <session>`. It prints a command.
+1. Run `<run>/bin/monet-source dev start --holder <session>`. It writes `<run>/dev-settings.json`, and it prints a command.
+   - Exit 2 with "is not a JSON object" names a settings file of `<home>/.claude` that it cannot read. Give the message to the owner, and run it again after the fix.
 2. Run that command from `<home>` with Bash.
 3. Run `<run>/bin/monet-source status` every 30 seconds, for 10 minutes at most.
 4. Wait until the `lease dev` line names the developer session.
@@ -90,6 +91,8 @@ The Brain starts the developer while the owner is present. This session runs in 
 6. In the pilot, `pwd -P` must print `<run>/dev`.
 7. Each tool of the developer makes one harmless call, and records it with `decision add`.
 8. Read the pilot decisions in `<run>/decisions.tsv`.
+
+The developer keeps its own folder, and `<run>/dev-settings.json` gives it the working directories of this project. The file also carries the deny and ask rules of `<home>/.claude/settings.json` and `<home>/.claude/settings.local.json`. It carries no allow rule, so a path outside these folders needs approval in the developer session.
 
 When the pilot fails, or a permission prompt stops it, that is one more item of the preflight list. Only when the pilot shows a prompt, ask the owner for allow rules. These rules are for `claude --bg`, `claude agents`, and `<run>/bin/monet-source`.
 

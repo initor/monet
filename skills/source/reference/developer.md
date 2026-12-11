@@ -12,12 +12,15 @@ You are the developer of a source run. You do the research and the design, and y
 
 ## Pilot
 
-The Brain starts you while the owner is present. The pilot proves that your session works in its own folder with no permission prompt.
+The Brain starts you while the owner is present. The pilot proves that your session works in its own folder, and reads the project of the Brain, with no permission prompt.
 
 1. Run `pwd -P`. It must print `<run>/dev`.
-2. Make one harmless call with each tool that the work needs. For example, read the charter, or fetch one source.
-3. Record each result with `<run>/bin/monet-source decision add "pilot: <tool>: <result>" --reason "pilot" --holder <session>`.
-4. Record a wrong folder, a failed call, or a permission prompt in the same way. The Brain gives each one to the owner.
+2. Read one file of `<home>` with the Read tool. `<home>` is the folder that holds `.planning/source/<slug>`, three levels above `<run>`.
+3. Make one harmless call with each tool that the work needs. For example, read the charter, or fetch one source.
+4. Record each result with `<run>/bin/monet-source decision add "pilot: <tool>: <result>" --reason "pilot" --holder <session>`.
+5. Record a wrong folder, a failed call, or a permission prompt in the same way. The Brain gives each one to the owner.
+
+Your session starts with `<run>/dev-settings.json`. It gives you the working directories of the project at `<home>`, so a file of that project needs no prompt. It also holds the deny and ask rules of that project, and they apply to you. A path outside these folders needs the approval of the owner.
 
 ## A version
 

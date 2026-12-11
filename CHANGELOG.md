@@ -20,6 +20,7 @@ This file lists the notable changes to monet in each release. The format follows
 
 ### Fixed
 
+- The developer session of `/monet:source` reads and edits the files of the project where the run started, with no permission prompt. Before, it started in `<run>/dev` with only that folder as its workspace, so each file of the same repo needed an approval, and a run with no one stopped there. `monet-source dev start` and the developer relay now write `<run>/dev-settings.json`, and the start command names it with `--settings`. The file gives the working directories of the project, and it carries the deny and ask rules of `.claude/settings.json` and `.claude/settings.local.json` of that project, so its restrictions hold in the developer session. A path outside these folders needs approval as before. A settings file that is not readable as rules stops `dev start` with exit 2.
 - The handoff relay fires again in a session on a 1M model. The default `window_tokens` is now 334000 in place of 1000000, in the hook, in `monet-source context`, and in the config that the coordinator of `/monet:gang run` writes, so the 80% threshold is 267200 tokens. Before, the threshold was 800000 tokens, and Claude Code 2.1.334 and later compact a session near 400K tokens, so the relay never fired. A project whose `.claude/handoff-relay.json` holds `window_tokens` 1000000 must lower it, unless its auto-compact window is set to 1M.
 
 ## [0.7.1] - 2026-11-09

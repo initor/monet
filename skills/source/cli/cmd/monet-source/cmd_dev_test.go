@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -110,6 +111,20 @@ func TestDevStart(t *testing.T) {
 	if ents, err := os.ReadDir(d.Path("handoff")); err != nil || len(ents) != 0 {
 		t.Fatalf("handoff/ holds %v, %v after the refusals; want nothing", ents, err)
 	}
+	// Project settings of <home> that hold no readable rules refuse the start, and write nothing.
+	home, settings := filepath.Dir(filepath.Dir(filepath.Dir(run))), d.Path(devSettingsName)
+	shared := filepath.Join(home, ".claude", "settings.json")
+	homeSettings(t, home, `{"permissions": {"deny": "Read"}}`, "")
+	want := "monet-source: dev start: " + shared + " is not a JSON object with lists of permission rules, so the developer would start without its rules\n"
+	if out, e, code := runSource(t, c, "dev", "start", "--holder", "h1"); code != exit.Refused || out != "" || e != want {
+		t.Fatalf("broken project settings: code %d, stdout %q, stderr %q", code, out, e)
+	}
+	if ents, err := os.ReadDir(d.Path("handoff")); err != nil || len(ents) != 0 {
+		t.Fatalf("handoff/ holds %v, %v after the refusal; want nothing", ents, err)
+	} else if _, err := os.Stat(settings); !os.IsNotExist(err) {
+		t.Fatalf("the refusal wrote %s (stat: %v)", settings, err)
+	}
+	homeSettings(t, home, `{"permissions": {"deny": ["Read(/secrets/**)"]}}`, "")
 	kick0 := d.Path("handoff", "dev-20261101T120000Z.md")
 	if err := os.MkdirAll(filepath.Join(kick0, "x"), 0o755); err != nil { // a folder at the kickoff path fails the write
 		t.Fatal(err)
@@ -137,8 +152,15 @@ func TestDevStart(t *testing.T) {
 		kick := d.Path("handoff", "dev-"+tc.stamp+".md")
 		out, e, code := runSource(t, &Ctx{Run: run, SkillDir: tc.skill, Now: tc.now}, "dev", "start", "--holder", "h1")
 		got, err := os.ReadFile(kick)
-		if fi, serr := os.Stat(d.Path("dev")); code != exit.OK || e != "" || out != devStartCommand(tc.slug, run, kick)+"\n" || err != nil || string(got) != devKickoff(tc.slug, run, tc.skill) || serr != nil || !fi.IsDir() {
+		if fi, serr := os.Stat(d.Path("dev")); code != exit.OK || e != "" || out != devStartCommand(tc.slug, run, settings, kick)+"\n" || err != nil || string(got) != devKickoff(tc.slug, run, tc.skill) || serr != nil || !fi.IsDir() {
 			t.Fatalf("%s: code %d, stdout %q, stderr %q, kickoff %q (err %v), dev/ err %v", tc.stamp, code, out, e, got, err, serr)
+		}
+		// The settings of the developer give <home> and the deny rule of its project, and no allow rule.
+		var ds devSettings
+		if text, err := os.ReadFile(settings); err != nil || json.Unmarshal(text, &ds) != nil || !reflect.DeepEqual(ds.Permissions, devPermissions{
+			Dirs: []string{home}, Deny: []string{"Edit(/" + settings + ")", "Read(/" + home + "/secrets/**)"},
+		}) || strings.Contains(string(text), "allow") {
+			t.Fatalf("%s: %s holds %q (err %v)", tc.stamp, settings, text, err)
 		}
 		steps, err := os.ReadFile(d.Path("relay", "dev.md"))
 		if cfg, found, cerr := relay.ReadConfig(d.Path("dev")); err != nil || string(steps) != testkit.RelayText || cerr != nil || !found || cfg.Procedure != d.Path("relay", "dev.md") {

@@ -108,15 +108,15 @@ func TestRelayPrompt(t *testing.T) {
 		{"brain", "h1", "auto", `{"name": "source demo brain", ` + flags + `}`, "", "source demo brain", "source demo brain 2",
 			[]string{"--effort", "high", "--plugin-dir", "/p", "--model", "opus", "--permission-mode", "auto"}},
 		{"dev", "d1", "", `{` + flags + `}`, "", "source demo dev", "source demo dev 2",
-			[]string{"--plugin-dir", "/p", "--effort", "medium", "--model", "opus", "--permission-mode", "acceptEdits"}},
+			[]string{"--plugin-dir", "/p", "--effort", "medium", "--settings", "<settings>", "--model", "opus", "--permission-mode", "acceptEdits"}},
 		// The job effort and model win over CLAUDE_EFFORT and the transcript.
 		{"brain", "h1", "plan", `{"name": "b 7", "respawnFlags": ["--model", "x y", "--effort=low"]}`, "max", "b 7", "b 8",
 			[]string{"--model", "x y", "--effort=low", "--permission-mode", "plan"}},
 		{"brain", "h1", "plan", `{"respawnFlags": ["--plugin-dir", "/p"]}`, "max", "source demo brain", "source demo brain 2",
 			[]string{"--plugin-dir", "/p", "--effort", "max", "--model", "opus", "--permission-mode", "plan"}},
-		// The dev drops any job effort, and the mode comes from the job flags.
-		{"dev", "d1", "", `{"respawnFlags": ["--effort=low", "--permission-mode", "plan"]}`, "max", "source demo dev", "source demo dev 2",
-			[]string{"--effort", "medium", "--model", "opus", "--permission-mode", "plan"}},
+		// The dev drops any job effort and any job settings, and the mode comes from the job flags.
+		{"dev", "d1", "", `{"respawnFlags": ["--effort=low", "--settings", "/old.json", "--settings=/o2.json", "--permission-mode", "plan"]}`, "max", "source demo dev", "source demo dev 2",
+			[]string{"--effort", "medium", "--settings", "<settings>", "--model", "opus", "--permission-mode", "plan"}},
 	} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			run, home, skill := relayRun(t, tc.job)
@@ -132,11 +132,14 @@ func TestRelayPrompt(t *testing.T) {
 				folder = filepath.Join(run, "dev")
 			}
 			for i, w := range tc.words {
-				toks[i] = token(w)
+				toks[i] = token(strings.Replace(w, "<settings>", filepath.Join(run, devSettingsName), 1))
 			}
 			want := relayCommand(folder, tc.next, toks, relayKickoffLine(tc.role, "demo", tc.name, tc.holder), prompt) + "\n"
 			if out, e, code := runSource(t, &Ctx{Run: run, SkillDir: skill}, args...); code != exit.OK || out != want || e != "" {
 				t.Fatalf("code %d, stderr %q\nstdout %q\nwant   %q", code, e, out, want)
+			}
+			if _, err := os.Stat(filepath.Join(run, devSettingsName)); (err == nil) != (tc.role == "dev") { // only the dev relay writes the settings
+				t.Errorf("%s after a %s relay: stat err %v", devSettingsName, tc.role, err)
 			}
 			if got, err := os.ReadFile(prompt); err != nil || string(got) != relayKickoff(tc.role, "demo", tc.name, tc.holder, run, skill, handoff) {
 				t.Errorf("prompt %q, err %v", got, err)
@@ -406,5 +409,27 @@ func TestRelayWordsComment(t *testing.T) {
 		if after, _ := os.ReadFile(file); code != tc.code || out != "" || e != tc.err || string(after) != string(before) {
 			t.Errorf("%q: code %d, stdout %q, stderr %q, file %q", tc.args, code, out, e, after)
 		}
+	}
+}
+
+// A dev relay refuses project settings of <home> that hold no readable rules,
+// and writes no kickoff. The Brain relay starts in <home>, and reads none.
+func TestRelayPromptDevSettingsRefusal(t *testing.T) {
+	run, home, skill := relayRun(t, `{}`)
+	homeSettings(t, home, "[]", "")
+	args := func(role, holder string) []string {
+		return []string{"relay", "prompt", "--role", role, "--handoff", filepath.Join(run, "handoff", role+"-1.md"), "--holder", holder, "--mode", "auto"}
+	}
+	want := "monet-source: relay prompt: " + filepath.Join(home, ".claude", "settings.json") + " is not a JSON object with lists of permission rules, so the developer would start without its rules\n"
+	if out, e, code := runSource(t, &Ctx{Run: run, SkillDir: skill}, args("dev", "d1")...); code != exit.Refused || out != "" || e != want {
+		t.Fatalf("dev: code %d, stdout %q, stderr %q", code, out, e)
+	}
+	for _, f := range []string{filepath.Join("handoff", "dev-1.prompt.txt"), devSettingsName} {
+		if _, err := os.Stat(filepath.Join(run, f)); !os.IsNotExist(err) {
+			t.Errorf("the refusal wrote %s (stat: %v)", f, err)
+		}
+	}
+	if out, e, code := runSource(t, &Ctx{Run: run, SkillDir: skill}, args("brain", "h1")...); code != exit.OK || out == "" || e != "" {
+		t.Fatalf("brain: code %d, stdout %q, stderr %q", code, out, e)
 	}
 }

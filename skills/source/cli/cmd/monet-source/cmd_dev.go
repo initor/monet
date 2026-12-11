@@ -17,7 +17,8 @@ func init() { commands["dev"] = subcommands("dev", devSubs) }
 var devSubs = map[string]func(c *Ctx, args []string) error{"hello": devHello, "beat": devBeat, "takeover": devTakeover, "start": devStart}
 
 // devStart needs a skill dir, renews brain, needs a seal, and reads the relay steps of the skill
-// (exit 2). Then it makes <run>/dev when missing, copies the steps to <run>/relay/dev.md, writes
+// (exit 2). Then it writes the settings of the developer session (writeDevSettings), makes
+// <run>/dev when missing, copies the steps to <run>/relay/dev.md, writes
 // the config of <run>/dev over any old one (R5, R9), writes the kickoff
 // <run>/handoff/dev-<stamp>.md (R4), and prints the command that starts the developer. It runs
 // nothing (call 14).
@@ -46,6 +47,10 @@ func devStart(c *Ctx, args []string) error {
 	if err != nil {
 		return err
 	}
+	settings, err := writeDevSettings("dev start", c.Run)
+	if err != nil {
+		return err
+	}
 	devSteps := d.Path("relay", "dev.md")
 	if err := os.MkdirAll(d.Path("dev"), 0o755); err != nil {
 		return err
@@ -58,7 +63,7 @@ func devStart(c *Ctx, args []string) error {
 	if err := store.WriteFileAtomic(kick, []byte(devKickoff(s.Slug, c.Run, skill)), 0o644); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(c.Stdout, devStartCommand(s.Slug, c.Run, kick))
+	_, err = fmt.Fprintln(c.Stdout, devStartCommand(s.Slug, c.Run, settings, kick))
 	return err
 }
 
