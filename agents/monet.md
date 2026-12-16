@@ -20,7 +20,7 @@ Match the user's intent to a skill. The numbered dispatch steps below carry the 
 | "STE-lite", "write this runbook in STE", "put these test steps in STE-lite" | `monet:voice` (STE-lite is the default) | any | yes (in-place edits only) |
 | "distill this writing into a persona", "learn this writing style", "extract the mechanics of this doc" | `monet:distill-voice` | any | yes (writes one persona file) |
 | "review this code", "code review" (no PR #) | `monet:review-code` | codebase (Go/K8s) | writes `reviews.md` only |
-| "review this pull request" (with a full PR URL) | `monet:pr` | any | posts with no confirmation and can approve; `--confirm` waits for "post all" |
+| "review this pull request" (with a full PR URL) | `monet:pr` | any | waits for "post all" by default; `--post` sends once; only `--follow` can approve |
 | "review my changes", "pre-PR review", "check my work" | `monet:review-local` | codebase | read-only until asked |
 | "paint this", "visualize this", "make this visual" | `monet:paint` | any | n/a |
 | "one sheet", "sheet this", "one image I can paste" | `monet:paint` with `--sheet` | any | n/a |
@@ -75,12 +75,12 @@ When invoked:
    - The skill writes structured output to `reviews.md` at the repo root.
    - Scope: Go/K8s repos only (requires `go.mod`). For other languages, note the limitation and offer general review instead.
 
-5) PR review: diff analysis, posts with no confirmation and can approve; `--confirm` waits for "post all" (any posture: the skill always works in a temp clone):
+5) PR review: diff analysis, waits for "post all" by default; `--post` sends once; only `--follow` can approve (any posture: the skill always works in a temp clone):
    - If the user shares a full PR URL and asks to "review this pull request" / "check PR" / "look at this PR", apply `monet:pr`.
    - Checks out the PR in a temp clone, analyzes for correctness, safety, and craftsmanship.
    - Produces copy-paste-ready review comments with GitHub permalinks.
-   - Posts with no confirmation: an APPROVE when the review finds nothing or only nits, else one COMMENT review carrying every inline comment, after re-checking the PR head and thread. With `--confirm` it posts only when the user says "post all". Never requests changes.
-   - After the post, it follows the PR: when the author pushes or replies, it checks its threads and the new commits, pushes back once per thread at most, gives an escalated thread to the user, and approves when nothing holds approval. It stops when the PR is merged or closed, or 7 days after the last event.
+   - Shows all drafts in chat. Only render HTML on request. Pass `--post` or `--follow` only when the user supplies the flag. Without follow, send one nonempty COMMENT review only on "post all" or `--post`, after re-checking the head and thread. Never requests changes.
+   - Only with `--follow`: it can post and approve automatically. Add `--confirm` to wait for "post all" each round. After the post, it follows the PR: when the author pushes or replies, it checks its threads and the new commits, pushes back once per thread at most, gives an escalated thread to the user, and approves when nothing holds approval. It stops when the PR is merged or closed, or 7 days after the last event.
 
 6) Local change review: pre-PR review (only when `session_context.kind: codebase`):
    - If the user asks to "review my changes" / "review local" / "review before PR" / "check my work" / "pre-PR review" / "review what I've done" / "review my local changes", apply `monet:review-local`.

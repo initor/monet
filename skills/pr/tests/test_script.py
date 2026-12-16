@@ -138,7 +138,7 @@ class StateCommands(unittest.TestCase):
             'version': 1,
             'pr': {'owner': 'o', 'repo': 'r', 'number': 12, 'url': URL, 'author': 'builder'},
             'me': 'reviewer',
-            'mode': {'confirm': False, 'html': False},
+            'mode': {'follow': False, 'confirm': False, 'html': False},
             'config': {'domain': '', 'agents': 3, 'model': 'opus'},
             'skill_dir': '/skills/pr',
             'driver': driver,
@@ -160,10 +160,10 @@ class StateCommands(unittest.TestCase):
         self.assertEqual(self.state_file.stat().st_mode & 0o077, 0)
         # The flags set the mode and the config.
         self.finish()
-        self.init('--confirm', '--html', '--domain', 'go services', '--agents', '5', '--model', 'sonnet',
+        self.init('--follow', '--confirm', '--html', '--domain', 'go services', '--agents', '5', '--model', 'sonnet',
                   now='2026-12-05T11:00:00Z')
         state = self.state()
-        self.assertEqual(state['mode'], {'confirm': True, 'html': True})
+        self.assertEqual(state['mode'], {'follow': True, 'confirm': True, 'html': True})
         self.assertEqual(state['config'], {'domain': 'go services', 'agents': 5, 'model': 'sonnet'})
         self.assertEqual(state['driver']['at'], '2026-12-05T11:00:00Z')
 
@@ -205,7 +205,7 @@ class StateCommands(unittest.TestCase):
             f'pr o/r#12 {URL}',
             'status reviewing',
             'driver sess-1',
-            'mode confirm=false html=false',
+            'mode confirm=false html=false follow=false',
             'head none',
             'rounds 0',
             'threads open=0 fixed=0 accepted=0 pushed-back=0 escalated=0',
@@ -224,7 +224,7 @@ class StateCommands(unittest.TestCase):
             f'pr o/r#12 {URL}',
             'status waiting-owner (escalated thread)',
             'driver sess-2 second',
-            'mode confirm=true html=true',
+            'mode confirm=true html=true follow=true',
             'head abc123',
             'rounds 2',
             'threads open=0 fixed=1 accepted=0 pushed-back=0 escalated=1',
@@ -504,6 +504,52 @@ class PostCommand(unittest.TestCase):
         self.assertEqual(proc.stdout, f'refused: {reason}\n')
         self.assertEqual(self.posts(), [])
         self.assertEqual(self.state(), before)
+
+    def test_single_review_with_and_without_html(self):
+        for html in (False, True):
+            for auto in (False, True):
+                with self.subTest(html=html, auto=auto):
+                    self.write_state(self.base_state())
+                    self.edit_state(status='done')
+                    # A single review needs no follow-up comment IDs.
+                    self.routes()
+                    self.run_pr('init', '--dir', str(self.dir), '--url', URL, '--skill-dir', '/skills/pr',
+                                *(['--html'] if html else []))
+                    mode = self.state()['mode']
+                    self.assertEqual(mode, {'follow': False, 'confirm': False, 'html': html})
+                    self.payload()
+                    before = len(self.posts())
+                    if not auto:
+                        self.post(code=7)
+                        self.assertEqual(len(self.posts()), before)
+                    self.post('--post' if auto else '--confirmed')
+                    self.assertEqual(self.state()['status'], 'done')
+                    self.assertEqual(self.state()['rounds'][0]['event'], 'COMMENT')
+                    self.post('--post', code=7)
+                    self.assertEqual(len(self.posts()), before + 1)
+
+    def test_single_review_rejects_unsafe_posts(self):
+        self.edit_state(mode={'follow': False, 'confirm': False, 'html': False})
+        self.payload(event='APPROVE', comments=(), severities=())
+        self.post('--post', code=7)
+        self.payload(comments=(), severities=())
+        self.post('--confirmed', code=7)
+        self.payload()
+        self.post('--post', '--confirmed', code=7)
+        self.routes(view={'headRefOid': 'moved'})
+        self.post('--post', code=6)
+        for follow, confirm in ((True, False), (False, True)):
+            self.edit_state(mode={'follow': follow, 'confirm': confirm, 'html': False})
+            self.post('--post', code=7)
+        self.assertEqual(self.posts(), [])
+
+    def test_single_review_does_not_retry_an_uncertain_send(self):
+        self.edit_state(mode={'follow': False, 'confirm': False, 'html': False})
+        self.payload()
+        self.routes(first=[{'match': '--method POST', 'stdout': '{}'}])
+        self.post('--post', code=3)
+        self.post('--post', code=7)
+        self.assertEqual(len(self.posts()), 1)
 
     def test_post_refuses_another_driver(self):
         self.payload()

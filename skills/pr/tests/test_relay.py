@@ -146,7 +146,7 @@ class Relay(unittest.TestCase):
     def test_no_live_session_names_the_next_step(self):
         body = self.section('After the handoff')
         self.assertIn('When `claude agents --json` shows no live session that runs, tell the owner, and tell the '
-                      'owner to run `/monet:pr <url>` in a new session, where `<url>` is the `url` of `pr` in '
+                      'owner to run `/monet:pr <url> --follow` in a new session, where `<url>` is the `url` of `pr` in '
                       '`<dir>/state.json`. Do nothing else.', body)
 
     def test_no_variable_in_a_reference_file(self):
