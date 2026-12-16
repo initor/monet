@@ -68,10 +68,11 @@ class Changelog(unittest.TestCase):
         self.assertRegex(entry.group(1), r"(?m)^### Fixed$")
         self.assertIn("`monet-source charter seal`", entry.group(1))
 
-    def test_unreleased_names_the_pr_review_limits(self):
+    def test_review_release_names_the_pr_review_limits(self):
         text = read(CHANGELOG)
-        entry = text.split("\n## [Unreleased]\n", 1)[1].split("\n## [", 1)[0]
-        flat = " ".join(entry.split())
+        entry = re.search(r"(?ms)^## \[0\.8\.0\] - \d{4}-\d{2}-\d{2}$(.*?)(?=^## |\Z)", text)
+        self.assertIsNotNone(entry, "no `## [0.8.0] - YYYY-MM-DD` heading")
+        flat = " ".join(entry.group(1).split())
         self.assertIn("A session holds one `/monet:pr` review. A second PR URL in that session is refused until "
                       "the first review is done: start a new session for it.", flat)
         self.assertIn("names the config file that is in force (`.claude/handoff-relay.json`, or the session "
