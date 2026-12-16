@@ -38,10 +38,10 @@ class PrPort(unittest.TestCase):
         meta = self.skill.frontmatter
         self.assertEqual(meta['name'], 'pr')
         self.assertEqual(meta['argument-hint'],
-                         '<pr-url> [--html] [--confirm] [--domain <expertise>] [--agents <N>] [--model <model>]')
+                         '<pr-url> [--html] [--post | --follow [--confirm]] [--domain <expertise>] [--agents <N>] [--model <model>]')
         self.assertLessEqual(len(meta['description']), 500)
         args = self.step('Arguments')
-        for needle in ('$ARGUMENTS', 'PR URL', '`--html`', '`--confirm`', '`--domain <expertise>`',
+        for needle in ('$ARGUMENTS', 'PR URL', '`--html`', '`--post`', '`--follow`', '`--confirm`', '`--domain <expertise>`',
                        '`--agents <N>`', '`--model <model>`', '`agent_model`', 'Default: `opus`.'):
             self.assertIn(needle, args)
         self.assertEqual(git('ls-files', 'import/skills/pr', 'import/commands/monet/pr.md'), '')
@@ -64,14 +64,14 @@ class PrPort(unittest.TestCase):
 
     def test_description_names_the_follow(self):
         desc = self.skill.frontmatter['description']
-        self.assertIn('else posts one COMMENT review, then follows the PR and approves when it is ready.', desc)
-        self.assertEqual(len(desc), 482)
+        self.assertIn('Only --follow watches the PR and can approve.', desc)
+        self.assertIn('--post for one COMMENT review', desc)
 
-    def test_catalog_row_says_it_posts_and_approves(self):
+    def test_catalog_row_names_the_default_gate(self):
         # The README catalog shows the first sentence of the description.
         import catalog
         first = catalog.first_sentence(self.skill.frontmatter['description'])
-        self.assertTrue(first.endswith(': it posts the review with no confirmation and can approve.'), first)
+        self.assertTrue(first.endswith(': it shows every draft and waits for "post all" by default.'), first)
         readme = (REPO / 'README.md').read_text(encoding='utf-8')
         self.assertIn('| `/monet:pr` | ' + first + ' |', readme)
 
@@ -179,6 +179,23 @@ class PrPort(unittest.TestCase):
         step = self.step('Step 9: Report')
         self.assertIn('List every `draft_comment` in the chat, grouped by severity, each with its file and line.',
                       step)
+
+        self.assertIn('complete text verbatim, including suggestion fences and bare permalinks', step)
+        self.assertIn('before any post, even with `--html` or `--post`', step)
+
+    def test_optional_outputs_do_not_give_ongoing_permission(self):
+        args = self.step('Arguments')
+        self.assertIn('Otherwise skip paint without asking.', args)
+        self.assertIn('Accept only a standalone flag supplied by the user', args)
+        resume = self.step('Resume')
+        self.assertIn('Do not resume, rerun reviewers, or post.', resume)
+        self.assertIn('a resume never inherits or accepts `--post`', resume)
+        step = self.step('Step 8: Choose the event and build the payload')
+        self.assertIn('cancel `--post` for the whole batch', step)
+        post = self.step('Step 10: Post')
+        self.assertIn('Immediately repeat both thread reads of Step 8.', post)
+        self.assertIn('Never retry automatically.', post)
+        self.assertIn('Do not enter Step 11.', post)
 
     def test_blocker_check(self):
         step = self.step('Step 7: Check each blocker')
@@ -631,7 +648,7 @@ class PrPort(unittest.TestCase):
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, step)
-        self.assertIn('list it for the owner as unverified. Then reach the owner for it as Step 10 says.',
+        self.assertIn('list it for the owner as unverified. In follow mode, reach the owner for it as Step 10 says.',
                       self.step('Step 7: Check each blocker'))
         self.assertIn('Under `--confirm`, the drafts now wait: reach the owner as Step 10 says.',
                       self.step('Step 9: Report'))

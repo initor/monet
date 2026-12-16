@@ -34,4 +34,4 @@ From now on, this session only carries messages between the owner and the live s
 - Act on no event: not a watch exit, not a relay notice, and not a hand-back. Start no watch, and post nothing.
 - When the owner writes to this session, send the owner's words, word for word, to the live session with SendMessage.
 - Show the owner each message that the live session sends here.
-- When `claude agents --json` shows no live session that runs, tell the owner, and tell the owner to run `/monet:pr <url>` in a new session, where `<url>` is the `url` of `pr` in `<dir>/state.json`. Do nothing else.
+- When `claude agents --json` shows no live session that runs, tell the owner, and tell the owner to run `/monet:pr <url> --follow` in a new session, where `<url>` is the `url` of `pr` in `<dir>/state.json`. Do nothing else.

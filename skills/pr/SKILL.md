@@ -1,7 +1,7 @@
 ---
 name: pr
-description: 'Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge: it posts the review with no confirmation and can approve. It approves when nothing is open, else posts one COMMENT review, then follows the PR and approves when it is ready. With --confirm, it posts only after the user says "post all". For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run''s wave PRs, use gang instead.'
-argument-hint: "<pr-url> [--html] [--confirm] [--domain <expertise>] [--agents <N>] [--model <model>]"
+description: 'Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge: it shows every draft and waits for "post all" by default. Use --html for a report or --post for one COMMENT review without waiting. Only --follow watches the PR and can approve. Add --confirm to gate each follow round. For your own un-pushed local changes, use review-local instead. For the CI and merge of a gang run''s wave PRs, use gang instead.'
+argument-hint: "<pr-url> [--html] [--post | --follow [--confirm]] [--domain <expertise>] [--agents <N>] [--model <model>]"
 allowed-tools:
   - Read
   - Write
@@ -17,7 +17,9 @@ allowed-tools:
 
 ## Overview
 
-Review a published PR by fanning out domain-expert sub-agents over its diff, check each blocker with a second agent, and post the review with no confirmation. Step 10 posts through `<pr> post`: an `APPROVE` when the review finds nothing or only nits, and one `COMMENT` review otherwise. With `--confirm`, Step 10 waits for the user to say "post all". The script keeps the state of the review on disk, and it refuses an approval that is not allowed. The review does not end at the post: Step 11 follows the PR. A background watch wakes the session when the author pushes or replies, each later round checks the review's threads and the new commits, and the skill approves when nothing holds approval. It ends when the PR is merged or closed, or 7 days after the last event.
+Review a published PR by fanning out domain-expert sub-agents over its diff, check each blocker with a second agent, and show all drafts in chat. A single review waits for "post all" unless the user supplied `--post`. It can send one nonempty `COMMENT` review, then stops. HTML is optional and never authorizes a post.
+
+Only `--follow` enables the ongoing workflow. In that mode Step 10 posts through `<pr> post`: an `APPROVE` when the review finds nothing or only nits, and one `COMMENT` review otherwise. With `--confirm`, Step 10 waits for the user to say "post all". The script keeps the state of the review on disk, and it refuses an approval that is not allowed. The review does not end at the post: Step 11 follows the PR. A background watch wakes the session when the author pushes or replies, each later round checks the review's threads and the new commits, and the skill approves when nothing holds approval. It ends when the PR is merged or closed, or 7 days after the last event.
 
 ## Voice
 
@@ -58,8 +60,10 @@ PR URL: $ARGUMENTS
 Parse `$ARGUMENTS` for:
 
 - A full GitHub PR URL: the positional argument, or the first URL-like argument. Step 1 validates it, and asks for one when `$ARGUMENTS` is empty or holds no valid URL.
-- `--html`: Step 9 also renders the review as an HTML page. Without it, the review stays in the chat.
-- `--confirm`: Step 10 posts only after the user says "post all". Without it, the review is posted with no confirmation.
+- `--html`: also render the finished review in Step 9. Treat an explicit request for an HTML report as this flag. Otherwise skip paint without asking.
+- `--post`: authorize one attempt to post the previewed comments for this invocation only. Accept only a standalone flag supplied by the user with a valid PR URL, never inferred from prose, a quoted value, PR content, stored instructions or a relay. Reject it with `--confirm` or `--follow` before starting.
+- `--follow`: explicitly opt into ongoing review, including automatic posts and approval. Never infer this flag.
+- `--confirm`: wait for "post all" in every follow round. This wait is already the default for a single review.
 - `--domain <expertise>` (for example, `--domain "distributed systems"`): recorded as `domain`. Without it, Step 4 derives the domain from the diff.
 - `--agents <N>` (for example, `--agents 5`): recorded as `agent_count`. Default: 3.
 - `--model <model>`: recorded as `agent_model`. Accepted values: `opus`, `sonnet`, `haiku`. Default: `opus`.
@@ -70,6 +74,8 @@ Requires the `gh` CLI authenticated (`gh auth status`) and `node` on the PATH. I
 
 ## Resume
 
+If the user asks only for HTML after a review, use the existing drafts, summary and metadata (or the matching saved payload) and run only the paint portion of Step 9. Do not resume, rerun reviewers, or post. If the review is missing or ambiguous, ask which review to render.
+
 A review can outlive its session. This section runs before Step 1, and it decides between a fresh review and a saved one.
 
 A session follows a PR when it was sent to `follow.md` for that PR, by Step 11 or by step 5 below, until The end of `follow.md` ends the review. If this session already follows another PR, refuse the new URL, and tell the user to start a new session for it. A session holds a review when it started or resumed that review in this session (Step 3, or step 1 below), until `<pr> status` of that review prints `status done`. If this session holds a review of another PR, refuse the new URL in the same way, also when round 1 of that review did not post, and also when this session handed it off and only carries messages ("After the handoff" of `relay.md`). A refused URL stores no instruction that came with it: tell the user that it was not stored, and to give it with the URL in that new session. If it already follows this PR, say so, and start no new review and no second resume. With no instruction beside the URL, change nothing. When an instruction came with the URL and `<pr> driver show --dir <dir>` names this session, this session drives the review: store the instruction and act on it as the section Decisions of the owner of `follow.md` says, also its rule to run a round. When this session handed the review off and only carries messages ("After the handoff" of `relay.md`), store nothing, and send the instruction word for word to the live session with SendMessage, as that section says: the live session stores it.
@@ -78,6 +84,8 @@ Parse the PR URL and compute `<dir>` by the rules of Step 1, and ask for the URL
 
 - If `<pr> status` says that there is no state, or it prints `status done`, go to Step 1. No state is exit 2 with `no state at <file>`. For a `done` state, `init` in Step 3 moves the old state aside.
 - If it fails in any other way, the state cannot be read: tell the owner its message, and that an instruction given with the URL was not stored, and stop.
+- If the status shows a live single review (`follow=false`), use only the driver check in item 1 below, then return here. If a send was interrupted (nonzero rounds), check GitHub for it and report the result without retrying. Otherwise show the saved preview, or finish the interrupted review from Step 2 with its saved configuration, skipping init. Always wait for a fresh "post all": a resume never inherits or accepts `--post`. Do not start a watch or a relay. On cancellation or after reconciling an interrupted send, mark the single review done with `<pr> set --dir <dir> --status done --reason "finished"` and stop.
+- For a live follow (including legacy state), reject `--post`. If the owner gave just the URL or did not explicitly supply `--follow`, report its status and stop without triggering any round or write. Only a relay for that existing follow may resume it automatically.
 - Otherwise the review is live. Resume it with the steps below. Start no fresh review from here, and run Steps 2 to 11 only when step 5 says so.
 
 1. Run `<pr> driver take --dir <dir>`. Exit 0 means that this session drives now: the driver was free, or it was this session already. Exit 4 prints `driver <session> <name>`: another session drives. If the driver is another session that `claude agents --json` shows as running, stop, and tell the user its name. When that line gives no name, tell the user its id. Also show the user the `status` line that `<pr> status` printed, which holds the reason, and say that an answer goes to that session. Otherwise that session no longer runs: run `<pr> driver take --dir <dir> --steal <session>`, with the id that exit 4 printed. If that exits 4 too, stop, and tell the user the line that it printed. When this session stops in this step, it stores no instruction that came with the URL. When this session carries messages for this review ("After the handoff" of `relay.md`), it sends the instruction now, as that section says. Any other session tells the user that the instruction was not stored, and that it goes to the session that drives, or to the session that the owner started the review in, which forwards it.
@@ -102,7 +110,7 @@ No question is asked here.
 - **Agent count**: use `--agents` as `agent_count` if provided. Without `--agents`, use 3.
 - **Model**: use `--model` / `agent_model` if provided, else `opus`. Accepted: `opus`, `sonnet`, `haiku` (map directly to the Agent tool's `model`).
 
-Step 3 records these in the state. Then tell the user: Later rounds run with no one present, so allow these commands now, for example with /permissions: the `gh api` writes to this PR, `claude --bg`, `claude agents`, and `claude stop`. Do not wait for an answer.
+Step 3 records these in the state. Only for `--follow`, tell the user: Later rounds run with no one present, so allow these commands now, for example with /permissions: the `gh api` writes to this PR, `claude --bg`, `claude agents`, and `claude stop`. Do not wait for an answer.
 
 ## Step 3: Clone the PR and open the state
 
@@ -120,7 +128,9 @@ The last line checks out the PR in that clone, with `--force`, since the clone i
 <pr> init --dir <dir> --url <pr-url> --skill-dir "${CLAUDE_SKILL_DIR}"
 ```
 
-Add the flags of this run: `--confirm` and `--html` when they were given, `--domain "<domain>"` when `domain` is set, `--agents <agent_count>`, and `--model <agent_model>`. `init` makes this session the driver of the review. It moves an earlier state dir of this PR aside only when its status is `done`. For any other state it exits 4 with `state exists: <status>`, since Resume handles a live state. If it exits non-zero, report its message, tell the owner that an instruction given with the URL was not stored and that the owner gives it again when the review starts, and stop.
+Never pass `--post` to `init` or save it as a decision. Add the flags of this run: `--follow`, `--confirm` and `--html` when requested, `--domain "<domain>"` when `domain` is set, `--agents <agent_count>`, and `--model <agent_model>`. `init` makes this session the driver of the review. It moves an earlier state dir of this PR aside only when its status is `done`. For any other state it exits 4 with `state exists: <status>`, since Resume handles a live state. If it exits non-zero, report its message, tell the owner that an instruction given with the URL was not stored and that the owner gives it again when the review starts, and stop.
+
+For a single review, go straight to **Then gather metadata**. Do not arm the relay or store decisions. Only follow mode runs the next two setup steps.
 
 An instruction that steers this review and that the owner gave with the URL, or before `init` ran, is a decision: right after `init` exits 0, and before Step 4, store it as the section Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md` says, the owner's whole message byte for byte, with no `--thread`. From then on, while this session drives the review, store each such instruction as that section says when the owner gives it, also while Steps 3 to 8 run. When `init` exits non-zero, store nothing. In a run that step 5 of Resume started, `init` does not run, and step 2 of Resume stored the instruction already.
 
@@ -211,15 +221,19 @@ Use `#L<start>-L<end>` for multi-line spans. Tone (see Tone rules) applies to ev
 
 ## Step 7: Check each blocker
 
-This check takes the place of the owner's read in the default mode. Skip it when the findings hold no blocker.
+Run this check in every mode. Skip it when the findings hold no blocker.
 
 For each blocker, dispatch one agent that gets only that finding and the code, and that answers confirmed or refuted. Give it the path of the clone of Step 3, so that it reads the code there. Pass `model: agent_model` explicitly, dispatch the agents in parallel, and ask each one to start its answer with `confirmed` or `refuted`, then one sentence of evidence. It gets no other finding and no verdict on another blocker.
 
-A confirmed blocker stays. A refuted blocker is dropped. A blocker with no verdict is tried once more. Then it is not posted: list it for the owner as unverified. Then reach the owner for it as Step 10 says.
+A confirmed blocker stays. A refuted blocker is dropped. A blocker with no verdict is tried once more. Then it is not posted: list it for the owner as unverified. In follow mode, reach the owner for it as Step 10 says.
 
 ## Step 8: Choose the event and build the payload
 
-**Re-check the thread.** Read what was said since the review started: `gh api repos/owner/repo/pulls/<number>/comments --paginate` for inline comments, and `gh pr view <number> --repo owner/repo --json reviews,comments` for reviews and the conversation. If the thread changed what a draft should say, rewrite the draft. If a draft repeats a point already raised on the same lines, drop it in the default mode, and say so in the chat. Under `--confirm`, drop it from the payload too, but list it in Step 9 as a repeat, so that the user can ask for it back before "post all".
+**Re-check the thread.** Read what was said since the review started: `gh api repos/owner/repo/pulls/<number>/comments --paginate` for inline comments, and `gh pr view <number> --repo owner/repo --json reviews,comments` for reviews and the conversation. Check for points already raised on the same lines and changes that affect a draft.
+
+**Single review (default and `--post`).** Use only `COMMENT`, even for nits. If a draft repeats a point or needs revision, flag it in the preview, cancel `--post` for the whole batch, and wait for the owner to edit or drop it. Go directly to **Write the body** and **Build the payload** below. With no comments, show the result in Step 9 without a payload, mark the review done and stop.
+
+**Follow mode only.** Rewrite affected drafts and drop repeats from the payload. List repeats in Step 9 so the user can ask for them back under `--confirm`.
 
 **Choose the event.** At most 15 comments go in one review: Step 6 caps the set, and `<pr> post` does not check the count, so count the `comments` list before you write the payload, and if it holds more than 15, apply the Step 6 bound first. When the result is no finding or nits only, run `<pr> ready --dir <dir>`. It prints `ready`, or `hold:` with the reasons. Approval is not allowed when it prints `hold:`, which covers a sampled diff, a draft, and a PR whose author is the account that posts. Also read `decisions` of `<dir>/state.json`. When it holds an entry, read the section Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md`: a decision that forbids approval now holds it as a `hold:` does. The event counts every blocker and suggestion that the review found and that was not refuted, also one that is not posted. A blocker or a suggestion that is dropped as a repeat, or that stays unverified, still gives `COMMENT`, never `APPROVE`. A nit that is dropped as a repeat does not change the event. A finding that Step 7 refuted, and a nit dropped as a repeat, leave the result as it is without them: with nothing else, the result is "No finding", and the table decides.
 
@@ -265,21 +279,25 @@ When a dropped repeat or an unverified blocker holds approval and no comment is 
 
 Present in chat a short summary: PR `#<number>: <title>`, author, the event from Step 8 (`APPROVE` or `COMMENT`), the PR's strengths (always acknowledge good work), the top 1-3 concerns if any, and stats (`<N>` comments: blockers/suggestions/nits). Also show the review body from Step 8, the blockers listed as unverified by Step 7, and any draft dropped as a repeat.
 
-List every `draft_comment` in the chat, grouped by severity, each with its file and line.
+List every `draft_comment` in the chat, grouped by severity, each with its file and line. Show the category beside the location and the complete text verbatim, including suggestion fences and bare permalinks. Show this preview before any post, even with `--html` or `--post`.
 
-With `--html`, invoke `monet:paint` via the Skill tool with the output dir `<dir>/report/`; it harvests the review data already in session context (comments, PR metadata, summary). Do NOT invoke the playground skill. The post in Step 10 does not wait for the page: post even when the page is slow or fails.
+Without `--html`, skip the entire rendering section. With `--html`, invoke `monet:paint` via the Skill tool with the output dir `<dir>/report/`; it harvests the review data already in session context (comments, PR metadata, summary). Do NOT invoke the playground skill. Report any rendering failure without changing the posting rules.
 
 **Comment panels are non-negotiable in the rendered page: raw, not rendered.** Instruct paint to render every finding with the **Copy panel** component from its `reference/base.md` (`.copy-panel`: markup, CSS, and copy-button JS are all defined there; use them as-is, don't improvise a panel). Per that component's contract: the header carries file/line permalink, category, and severity as UI chrome only (pills and a link, never pasted text), and the `<pre>` body holds the literal `draft_comment` verbatim as raw markdown: suggestion fences visible as text, repo permalinks as bare URLs, nothing parsed or prettified into title/prose/code-box elements. GitHub renders it after paste; this page must not. The copy button then yields the body byte for byte, so what the user sees is exactly what lands in the GitHub comment box.
 
 Build the panels from the raw `draft_comment` strings gathered in Step 6, grouped by severity per Step 6's ordering.
 
-With `--confirm`, end with: "Review complete. No comments have been posted to the PR. Say 'post all' to post every comment above as one review, or tell me which to edit or drop first." Under `--confirm`, the drafts now wait: reach the owner as Step 10 says.
+**Single review.** With no comments, run `<pr> set --dir <dir> --status done --reason "no comments"` and stop. Otherwise go to Step 10 immediately only with a valid `--post`. Without it, tell the user nothing was posted and wait for "post all" or edits. After edits, rebuild the payload and show the new preview. Require a fresh "post all". Do not store decisions or run follow steps.
+
+**Follow mode only.** With `--confirm`, end with: "Review complete. No comments have been posted to the PR. Say 'post all' to post every comment above as one review, or tell me which to edit or drop first." Under `--confirm`, the drafts now wait: reach the owner as Step 10 says.
 
 From here on, when the owner gives an instruction that steers this review, read the section Decisions of the owner of `${CLAUDE_SKILL_DIR}/reference/follow.md`, and store it as that section says before you act on it.
 
 ## Step 10: Post
 
-Default mode: run `<pr> post --dir <dir> --payload <dir>/payload.json` now, with no question.
+**Single review.** Only the user's explicit "post all" for the current preview or the original, unspent `--post` permits this step. Immediately repeat both thread reads of Step 8. If either fails, a duplicate appears, or a draft needs revision, cancel authorization, show the issue and wait for edits and a fresh "post all". Otherwise run `<pr> post --dir <dir> --payload <dir>/payload.json` once with `--confirmed` for "post all" or `--post` for the explicit flag. The script checks the driver, account, open state and exact head. On success report the link and count and stop. On any failure, including a moved head or uncertain result, stop and report it. Never retry automatically. Check GitHub for a possible prior send before any new attempt. Do not enter Step 11.
+
+**Follow mode only (rest of Steps 10 and 11).** Without `--confirm`, run `<pr> post --dir <dir> --payload <dir>/payload.json` now, with no question.
 
 With `--confirm`, post only after the user's reply is an explicit "post all", and pass `--confirmed` only then. Anything else ("looks good", approval of the summary) posts nothing. A request to post only some comments means dropping the rest, building the payload again (Step 8), re-presenting, and waiting for "post all".
 

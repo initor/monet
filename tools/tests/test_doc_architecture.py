@@ -214,7 +214,7 @@ class ArchitectureDoc(unittest.TestCase):
     def test_hook_names_the_pr_skill(self):
         body = section(doc_text(), "hook")
         self.assertSentence(body, r"^`/monet:pr` arms the relay for its own session at the start "
-                                  r"of each review, so a review that lasts for days hands itself "
+                                  r"of each `--follow` review, so a review that lasts for days hands itself "
                                   r"to a new background session\.$")
 
     def test_readme_links_the_source_design(self):

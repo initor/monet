@@ -2,7 +2,7 @@
 // pr.mjs: owns the review state of one PR on disk, for the pr skill.
 //
 //   node pr.mjs dir --url <pr-url> --data-dir <path>
-//   node pr.mjs init --dir <d> --url <u> --skill-dir <path> [--confirm] [--html]
+//   node pr.mjs init --dir <d> --url <u> --skill-dir <path> [--follow] [--confirm] [--html]
 //                    [--domain <t>] [--agents <n>] [--model <m>]
 //   node pr.mjs status --dir <d>
 //   node pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>]
@@ -10,7 +10,7 @@
 //   node pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]
 //   node pr.mjs decide --dir <d> --text-file <file> [--thread <id>]
 //   node pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]
-//   node pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]
+//   node pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed | --post]
 //   node pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]
 //   node pr.mjs delta-base --dir <d> --clone <path>
 //   node pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]
@@ -59,13 +59,13 @@ import {
 
 const USAGE = [
   'usage: pr.mjs dir --url <pr-url> --data-dir <path>',
-  '       pr.mjs init --dir <d> --url <u> --skill-dir <path> [--confirm] [--html] [--domain <t>] [--agents <n>] [--model <m>]',
+  '       pr.mjs init --dir <d> --url <u> --skill-dir <path> [--follow] [--confirm] [--html] [--domain <t>] [--agents <n>] [--model <m>]',
   '       pr.mjs status --dir <d>',
   '       pr.mjs set --dir <d> [--status <s> [--reason <text>]] [--sampled <true|false>] [--domain <t>] [--skill-dir <path>] [--reviewed-head <sha>] [--origin]',
   '       pr.mjs thread set --dir <d> --thread <id> --status <s> [--seen <comment id>]',
   '       pr.mjs decide --dir <d> --text-file <file> [--thread <id>]',
   '       pr.mjs ready --dir <d> [--delta-blockers <n>] [--delta-sampled]',
-  '       pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed]',
+  '       pr.mjs post --dir <d> --payload <file> [--delta-blockers <n>] [--delta-sampled] [--confirmed | --post]',
   '       pr.mjs reply --dir <d> --thread <id> --body-file <file> [--pushback] [--confirmed]',
   '       pr.mjs delta-base --dir <d> --clone <path>',
   '       pr.mjs watch --dir <d> [--once] [--quiet <s>] [--max-seconds <s>]',
@@ -85,13 +85,13 @@ const ARRAYS = ['rounds', 'threads', 'replies', 'decisions'];
 // take no value.
 const FLAGS = {
   dir: { values: ['url', 'data-dir'], switches: [] },
-  init: { values: ['dir', 'url', 'skill-dir', 'domain', 'agents', 'model'], switches: ['confirm', 'html'] },
+  init: { values: ['dir', 'url', 'skill-dir', 'domain', 'agents', 'model'], switches: ['follow', 'confirm', 'html'] },
   status: { values: ['dir'], switches: [] },
   set: { values: ['dir', 'status', 'reason', 'sampled', 'domain', 'skill-dir', 'reviewed-head'], switches: ['origin'] },
   'thread set': { values: ['dir', 'thread', 'status', 'seen'], switches: [] },
   decide: { values: ['dir', 'text-file', 'thread'], switches: [] },
   ready: { values: ['dir', 'delta-blockers'], switches: ['delta-sampled'] },
-  post: { values: ['dir', 'payload', 'delta-blockers'], switches: ['delta-sampled', 'confirmed'] },
+  post: { values: ['dir', 'payload', 'delta-blockers'], switches: ['delta-sampled', 'confirmed', 'post'] },
   reply: { values: ['dir', 'thread', 'body-file'], switches: ['pushback', 'confirmed'] },
   'delta-base': { values: ['dir', 'clone'], switches: [] },
   watch: { values: ['dir', 'quiet', 'max-seconds'], switches: ['once'] },
@@ -332,7 +332,7 @@ function cmdInit(flags) {
     version: 1,
     pr: { owner, repo, number, url: `https://github.com/${owner}/${repo}/pull/${number}`, author },
     me,
-    mode: { confirm: flags.confirm === true, html: flags.html === true },
+    mode: { follow: flags.follow === true, confirm: flags.confirm === true, html: flags.html === true },
     config: { domain: flags.domain || '', agents, model: flags.model || 'opus' },
     skill_dir: flags['skill-dir'],
     driver: { session: sid, name: '', at },
@@ -358,7 +358,7 @@ function cmdStatus(flags) {
     `pr ${s.pr.owner}/${s.pr.repo}#${s.pr.number} ${s.pr.url}`,
     `status ${s.status}${s.reason ? ` (${s.reason})` : ''}`,
     driverLine(s.driver),
-    `mode confirm=${s.mode.confirm} html=${s.mode.html}`,
+    `mode confirm=${s.mode.confirm} html=${s.mode.html} follow=${s.mode.follow ?? true}`,
     `head ${s.reviewed_head || 'none'}`,
     `rounds ${s.rounds.length}`,
     `threads ${THREAD_STATUSES.map((k) => `${k}=${count(k)}`).join(' ')}`,
@@ -595,6 +595,19 @@ function cmdPost(flags) {
   const { review } = payload;
   const dir = path.resolve(flags.dir);
   const state = loadState(dir);
+  // Reviews saved before the follow flag were all ongoing. A single
+  // review never persists permission to post, even across a failed send.
+  const single = state.mode.follow === false;
+  if (flags.post && (!single || flags.confirmed || state.mode.confirm)) {
+    throw new Outcome(7, 'refused: --post conflicts with follow or confirmation');
+  }
+  if (single) {
+    if (!flags.post && !flags.confirmed) throw new Outcome(7, 'refused: need --post or --confirmed');
+    if (state.status === 'done' || state.rounds.length) throw new Outcome(7, 'refused: single review already attempted');
+    if (review.event !== 'COMMENT' || !review.comments.length || review.comments.length > 15) {
+      throw new Outcome(7, 'refused: single review needs a COMMENT with 1 to 15 comments');
+    }
+  }
   guardWrite(state, flags);
   const view = viewPr(state);
   if (view.state !== 'OPEN' || view.headRefOid !== review.commit_id) {
@@ -641,20 +654,20 @@ function cmdPost(flags) {
   if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0) {
     throw new RelayError(3, `pr: GitHub gave no valid review id: ${JSON.stringify(posted)}`);
   }
-  // The round is recorded as posted in one write, only after its threads were
-  // read, so that a failure before it leaves a round that the next post resumes.
-  const threads = fetchThreads(state, sent, posted.id, n);
-  // A read that gives another number of comments than the review sent is
-  // stale: nothing is recorded, and the next post adopts the review and reads again.
-  if (threads.length !== sent.review.comments.length) {
-    throw new RelayError(3, `pr: GitHub gave ${threads.length} comments of review ${posted.id}, and the payload `
-      + `has ${sent.review.comments.length}; run post again to read them again`);
+  // Only a follow needs thread IDs. A stale read leaves that round open
+  // for adoption, but must never prompt another send for a single review.
+  if (!single) {
+    const threads = fetchThreads(state, sent, posted.id, n);
+    if (threads.length !== sent.review.comments.length) {
+      throw new RelayError(3, `pr: GitHub gave ${threads.length} comments of review ${posted.id}, and the payload `
+        + `has ${sent.review.comments.length}; run post again to read them again`);
+    }
+    state.threads.push(...threads);
   }
   const { event } = sent.review;
   Object.assign(round, { review_id: posted.id, event, posted_at: adopted ? posted.submitted_at : at });
-  state.threads.push(...threads);
   state.reviewed_head = sent.review.commit_id;
-  state.status = event === 'APPROVE' ? 'approved' : 'watching';
+  state.status = single ? 'done' : (event === 'APPROVE' ? 'approved' : 'watching');
   state.reason = '';
   state.last_event_at = at;
   saveState(dir, state);
@@ -782,6 +795,7 @@ function cmdReply(flags) {
   if (!body.trim()) throw usageError(`${flags['body-file']} holds no text`);
   const dir = path.resolve(flags.dir);
   const state = loadState(dir);
+  if (state.mode.follow === false) throw new Outcome(7, 'refused: replies require --follow');
   const thread = findThread(state, id);
   guardWrite(state, flags);
   const limited = () => flags.pushback && (Number(thread.pushbacks) || 0) >= MAX_PUSHBACKS;
@@ -1081,6 +1095,7 @@ function cmdWatch(flags) {
   now();
   // A last_event_at that is no time would hold the deadline off for ever.
   const state = loadState(dir);
+  if (state.mode.follow === false) throw new Outcome(7, 'refused: watch requires --follow');
   if (Number.isNaN(eventTime(state))) {
     throw new RelayError(3, `pr: last_event_at in ${stateFile(dir)} is not a time: ${JSON.stringify(state.last_event_at)}`);
   }
