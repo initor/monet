@@ -4,8 +4,11 @@ This file lists the notable changes to monet in each release. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
 ### Added
 
+- `/monet:inflight` shows work in progress and its estimated completion times.
 - `/monet:pr <url> --follow` follows the PR after its review. When the author replies or pushes, it checks each of its threads and the new commits, and it approves when nothing holds approval. It pushes back once per thread at most, and then it gives the thread to the user. The watch ends when the PR is merged or closed, or 7 days after the last event. It needs Node 22.
 - A `/monet:pr` review with `--follow` outlives its session. `/monet:pr <url> --follow` in a new session resumes the saved review, and the relay hook is armed for each review session, so a full context hands the review to a new background session.
 - The relay hook takes a per-session config. `hooks/relay-ctl.mjs arm --procedure <file>` arms the relay for one session in any folder, with no `.claude/handoff-relay.json`.
