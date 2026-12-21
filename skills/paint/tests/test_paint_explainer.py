@@ -2,7 +2,6 @@
 """Check paint's explainer layout: the vendored Hairline kernel, the script that fills a page's
 scripts, and the page's own check, run the way the skill tells an agent to run it."""
 from pathlib import Path
-import hashlib
 import re
 import shutil
 import subprocess
@@ -10,7 +9,7 @@ import tempfile
 import unittest
 
 PAINT = Path(__file__).resolve().parents[1]
-HAIRLINE = PAINT.parent / 'hairline-create'
+HAIRLINE = PAINT / 'hairline'
 DOC = PAINT / 'reference/explainer.md'
 FILL = PAINT / 'scripts/explainer.mjs'
 HOST = PAINT / 'scripts/explainer-host.js'
@@ -50,19 +49,6 @@ def fill(page_path, figure=EXAMPLE, script=FILL):
     return subprocess.run([NODE, str(script), str(page_path), str(figure)], capture_output=True, text=True)
 
 
-class VendoredHairlineTests(unittest.TestCase):
-    def test_kernel_matches_the_hash_in_its_first_line(self):
-        k = (HAIRLINE / 'kernel.js').read_text().replace('\r\n', '\n').rstrip()
-        cut = k.index('\n')
-        want = re.search(r'sha256:([0-9a-f]{64})', k[:cut]).group(1)
-        self.assertEqual(hashlib.sha256((k[cut + 1:] + '\n').encode()).hexdigest(), want)
-
-    def test_the_copy_carries_its_license_and_its_pin(self):
-        self.assertIn('MIT License', (HAIRLINE / 'LICENSE').read_text())
-        self.assertIn('Lucas Marques', (HAIRLINE / 'LICENSE').read_text())
-        self.assertRegex((HAIRLINE / 'UPSTREAM.md').read_text(), r'at commit\s+[0-9a-f]{40}')
-
-
 @unittest.skipUnless(NODE, 'node is required')
 class FillTests(unittest.TestCase):
     def test_scripts_parse(self):
@@ -76,6 +62,9 @@ class FillTests(unittest.TestCase):
             p.write_text(page())
             self.assertEqual(fill(p).returncode, 0)
             once = p.read_text()
+            self.assertEqual(once.count((HAIRLINE / 'LICENSE').read_text()), 1)
+            embedded = once.split('<script id="hl-kernel">', 1)[1].split('</script>', 1)[0]
+            self.assertEqual(embedded, '\n' + (HAIRLINE / 'kernel.js').read_text())
             self.assertEqual(once.count('var HL = '), 1)
             self.assertEqual(once.count('window.hairline = (figure)'), 1)
             self.assertEqual(once.count('name: "layers"'), 1)
@@ -98,10 +87,12 @@ class FillTests(unittest.TestCase):
             with self.subTest(edit=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / 'paint/scripts').mkdir(parents=True)
-                (root / 'hairline-create').mkdir()
+                (root / 'paint/hairline').mkdir()
                 for f in (FILL, HOST):
                     shutil.copy(f, root / 'paint/scripts' / f.name)
-                (root / 'hairline-create/kernel.js').write_text(edited)
+                for name in ('build.mjs', 'LICENSE'):
+                    shutil.copy(HAIRLINE / name, root / 'paint/hairline' / name)
+                (root / 'paint/hairline/kernel.js').write_text(edited)
                 p = root / 'x.html'
                 p.write_text(page())
                 run = fill(p, script=root / 'paint/scripts/explainer.mjs')

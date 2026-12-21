@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -113,6 +114,29 @@ class Readme(unittest.TestCase):
                 m = re.fullmatch(r"/monet:([a-z0-9-]+)( .*)?", example)
                 self.assertIsNotNone(m, "use `claude --agent monet:monet` or `/monet:<name>`")
                 self.assertTrue((ROOT / "skills" / m.group(1) / "SKILL.md").is_file())
+
+    def test_paint_examples_and_credits(self):
+        examples = section("First run")
+        self.assertRegex(examples, r"`/monet:paint [^`]*architecture diagram[^`]*`")
+        self.assertIn("`/monet:paint --explore ", examples)
+        credits = section("Credits")
+        for project, upstream in (("Hairline", "lucasmarkes/hairline"), ("Anatomy", "wheresryan22/anatomy")):
+            with self.subTest(project=project):
+                self.assertIn(f"[{project}](https://github.com/{upstream})", credits)
+        retired = re.findall(r"/monet:(?:visual-design|hairline-create|anatomy|visualize)\b", read())
+        self.assertEqual(retired, [])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not on PATH")
+    def test_paint_example_is_current(self):
+        diagram = ROOT / "skills/paint/diagram"
+        for asset in ("docs/assets/paint-architecture.svg", "docs/assets/paint-interactive.png"):
+            self.assertIn(f"]({asset})", section("First run"))
+            self.assertTrue((ROOT / asset).is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            svg = Path(tmp) / "architecture.svg"
+            subprocess.run(["node", str(diagram / "build.mjs"), str(diagram / "examples/architecture.json"),
+                            str(svg)], capture_output=True, check=True, timeout=10)
+            self.assertEqual(svg.read_bytes(), (ROOT / "docs/assets/paint-architecture.svg").read_bytes())
 
     def test_configuration_matches_manifest(self):
         body = section("Configuration")

@@ -27,11 +27,19 @@ flowchart LR
 
 ## Skills
 
-Each `skills/<name>/SKILL.md` is one skill, and a user types it as `/monet:<name>`. The plugin ships no `commands/` dir. The old command wrappers folded into their skills, so each `/monet:<name>` that worked before keeps its name.
+Each `skills/<name>/SKILL.md` is one skill, and a user types it as `/monet:<name>`. The old command wrappers folded into their skills when monet became a plugin. The plugin ships no `commands/` dir.
 
 A skill names its own files as `${CLAUDE_SKILL_DIR}/<path>`. `${CLAUDE_SKILL_DIR}` expands to the skill's dir in the installed plugin. A skill names a plain file of another skill as `${CLAUDE_PLUGIN_ROOT}/skills/<other>/<path>`. `${CLAUDE_PLUGIN_ROOT}` expands to the root of the installed plugin.
 
 One skill calls another as `monet:<name>` through the Skill tool. For example, `review-local` calls `monet:paint` to draw its report, and `pr` does so only with `--html`. A skill never reads another skill's `SKILL.md` by path, because a raw read does not expand the placeholders in it.
+
+`/monet:paint` reads an internal guide under `skills/paint/` based on the request.
+
+- `reference/report.md` covers report pages, sheets, and guided explainers.
+- `diagram/guide.md` renders architecture, topology, and sequence diagrams. It saves HTML and editable JSON by default and can also produce SVG for a README or report.
+- `hairline/guide.md` builds lightweight isometric figures that respond to the pointer.
+- `anatomy/guide.md` models how the parts of a mechanism move together.
+- `design/guide.md` produces one logo, animation, or page by default. The user can ask for options or pass `--explore` to compare designs in rounds.
 
 ## The agent
 
@@ -89,4 +97,6 @@ User data is not in the plugin dir, because Claude Code replaces the plugin cach
 
 ## Run scratch
 
-Five skills write run scratch under the target repo's `.planning/`: `gang`, `handoff`, `review-local`, `teach`, and `visual-design`. The `source` skill writes each run to `.planning/source/<slug>/` in the folder where the owner starts the kickoff. The target repo is the one that the user works in, not this repo. Other output, such as a `paint` page or the `reviews.md` of `review-code`, goes where the user or the skill names it. Only user data goes to the data dir, and nothing writes inside the plugin dir.
+`gang`, `handoff`, `paint`, `review-local`, and `teach` write scratch files under `.planning/` in the repo where the user works. The `source` skill writes each run to `.planning/source/<slug>/` in the folder where the owner starts the kickoff.
+
+For design rounds, `paint` uses the user's work folder or, when Git ignores it, `.planning/tmp/visual-design/<topic>/`. Pass a folder containing `goal.md` to `/monet:paint` to resume. Other output, such as a `paint` report or the `reviews.md` of `review-code`, goes where the user or the skill names it. Only user data goes to the data dir, and nothing writes inside the plugin dir.

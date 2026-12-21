@@ -5,13 +5,13 @@ one figure in the middle and plain words around it: a title, a short summary, a 
 numbered steps. Each step is one part of the figure. Point at a step, and the figure answers there.
 Point at a part of the figure, and its step lights up.
 
-The figure is a Hairline figure: an isometric line drawing that answers the pointer. The
-`hairline-create` skill draws it, on Hairline's engine and to Hairline's ten rules. Its folder is
-`${CLAUDE_PLUGIN_ROOT}/skills/hairline-create`. This file adds what an explainer needs on top.
+Paint draws the figure with the bundled Hairline engine in `${CLAUDE_SKILL_DIR}/hairline`.
+Use `${CLAUDE_SKILL_DIR}/hairline/guide.md` for the isometric drawing and its pointer interactions.
+This layout adds the links between the figure and the steps.
 
-Use an explainer only when the request asks for one: `--explainer`, "explain this to a newcomer", or
-"a picture explainer". For an expert who wants structure at a glance, a sheet fits better. For a
-what-if the reader drives with inputs, the page layout fits better.
+Use this layout when the user wants to teach one idea with a picture, including `--explainer`,
+"explain this to a newcomer" and "a picture explainer". For an expert who wants structure at a
+glance, a sheet fits better. For a what-if the reader drives with inputs, the page layout fits better.
 
 ## Rules
 
@@ -35,32 +35,29 @@ limits.
 ## Order of work
 
 1. **Name.** Settle the base name once, as `{slug}-{date}`. When a `.md`, `.html` or `.png` of that
-   name exists in the output directory, add `-2` or `-3`. Every file below takes the base name.
+   name exists in the output directory, add `-2`, `-3` and so on until all three names are free.
+   The figure source has its own name.
 2. **Words.** Write `<base>.md` first: a `#` title, the summary, the steps, the optional
    `## In practice`, and a `Sources:` line. Write each step as `1. **Title.** Detail.` Check the file
    with the voice skill's checker, by absolute path:
    `python3 ${CLAUDE_PLUGIN_ROOT}/skills/voice/scripts/ste_check.py <file>`. Fix every line it
    reports. It checks only the card's caps, and the page check counts the rest.
-3. **Figure concept.** Load the hairline-create skill with the Skill tool as
-   `monet:hairline-create`, and take from it only what this file names. Read
-   `${CLAUDE_PLUGIN_ROOT}/skills/hairline-create/concepts.md`. Offer two or three concepts in the
-   format of Step 1 of hairline-create, and wait for the pick. With nobody to ask, take the one
-   with the strongest rest pose and say which. Each concept names one part per step. Then add the
-   legend for the picked concept to the words file, after the summary, and check the file again.
-4. **Figure.** Follow Steps 2 and 3 of hairline-create, which step 3 loaded with the Skill tool as
-   `monet:hairline-create`, in the output directory. Write `<name>.js`, then build, validate, and
-   look at it. Keep the four additions under "The figure" below. Skip its Step 4, except its last
-   line: in the confirmation, say what you could not verify.
-5. **Page.** Write `<base>.html` from the skeleton below, with the words from the words file. Drop
-   the period after each step title. Then fill its three scripts:
-   `node ${CLAUDE_PLUGIN_ROOT}/skills/paint/scripts/explainer.mjs <page.html> <name>.js`. Run it
-   again after any change to the figure. Copy any change to the words back into the words file.
-6. **Check and export,** as the last section says. Then open the HTML, as Step 5 of paint's
-   `SKILL.md` says for a page.
+3. **Figure concept.** Read `${CLAUDE_SKILL_DIR}/hairline/concepts.md`. Use the requested object or
+   choose one with a clear silhouette at rest and one visible part per step. Proceed directly.
+   Add the legend after the summary in the words file, then check the file again.
+4. **Figure.** Follow Build and Check in `${CLAUDE_SKILL_DIR}/hairline/guide.md` in the output directory.
+   Write `<name>.js` with the four additions below. Build and validate the standalone figure,
+   then inspect it in a browser. Keep this page for verification only.
+5. **Page.** Write `<base>.html` from the skeleton below with the words from the words file. Drop
+   the period after each step title. Fill its three scripts with
+   `node ${CLAUDE_SKILL_DIR}/scripts/explainer.mjs <page.html> <name>.js`. Run it again after any change to
+   the figure. Copy any change to the words back into the words file.
+6. **Check and export.** Follow the last section, then return the local files as Paint directs.
+   Report any checks you could not run.
 
 ## The figure
 
-The figure keeps all ten rules of `${CLAUDE_PLUGIN_ROOT}/skills/hairline-create/rules.md`. An explainer adds four.
+The figure keeps all ten rules of `${CLAUDE_SKILL_DIR}/hairline/rules.md`. An explainer adds four.
 
 - **One part per step.** The pointer picks one part at a time: the "one of many" or the "scrub and
   pick" answer of `concepts.md`. Step N is part N, and the parts read in step order across the
@@ -74,9 +71,9 @@ The figure keeps all ten rules of `${CLAUDE_PLUGIN_ROOT}/skills/hairline-create/
 - **The legend decodes it.** Rule 10 keeps words out of the figure. The legend says what the
   object stands for and what the parts are, so the figure is never a riddle.
 
-`${CLAUDE_PLUGIN_ROOT}/skills/paint/reference/explainer-layers.js` keeps all four: a stack of image layers whose plates the
-pointer picks by height. Read it with the examples of `hairline-create` before drawing. The page
-mounts the figure at the middle of its `range`, and it shows no slider.
+Read `${CLAUDE_SKILL_DIR}/reference/explainer-layers.js` with the Hairline examples before drawing.
+It shows a stack of image layers. The pointer picks a plate by height. The page mounts the figure
+at the middle of its `range` and hides the slider.
 
 ## Skeleton
 

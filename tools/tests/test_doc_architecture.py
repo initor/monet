@@ -126,6 +126,16 @@ class ArchitectureDoc(unittest.TestCase):
         self.assertSentence(body, [r"routing table", r"dispatch step"])
         self.assertSentence(body, r"plugins ignore `permissionMode`")
 
+    def test_paint_guides_match_the_skill(self):
+        body = section(doc_text(), "Skills")
+        paint = (SKILLS / "paint" / "SKILL.md").read_text(encoding="utf-8")
+        for name in ("reference/report.md", "diagram/guide.md", "hairline/guide.md",
+                     "anatomy/guide.md", "design/guide.md"):
+            with self.subTest(guide=name):
+                self.assertIn(f"`{name}`", body)
+                self.assertIn("${CLAUDE_SKILL_DIR}/" + name, paint)
+                self.assertTrue((SKILLS / "paint" / name).is_file())
+
     def test_output_style_section(self):
         body = section(doc_text(), "output style")
         self.assertSentence(body, r"`monet:ste-lite`")
@@ -178,10 +188,10 @@ class ArchitectureDoc(unittest.TestCase):
         body = section(doc_text(), "Run scratch")
         line = [s for s in sentences(body) if "`.planning/`" in s]
         self.assertTrue(line, "no sentence names `.planning/`")
-        for name in ("gang", "handoff", "review-local", "teach",
-                     "visual-design"):
+        for name in ("gang", "handoff", "review-local", "teach", "paint"):
             with self.subTest(skill=name):
                 self.assertIn(f"`{name}`", line[0])
+        self.assertIn("`.planning/tmp/visual-design/<topic>/`", body)
         self.assertSentence(body, r"^The `source` skill writes each run to "
                                   r"`\.planning/source/<slug>/` in the folder where "
                                   r"the owner starts the kickoff\.$")

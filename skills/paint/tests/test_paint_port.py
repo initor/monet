@@ -13,15 +13,9 @@ SKILL_MD = SKILL / 'SKILL.md'
 EXPLAINER = SKILL / 'reference/explainer.md'
 ROOT = '${CLAUDE_PLUGIN_ROOT}'
 OWN = '${CLAUDE_SKILL_DIR}'
-HAIRLINE = ROOT + '/skills/hairline-create'
+HAIRLINE = OWN + '/hairline'
 EM_DASH = chr(0x2014)
 TEXT_SUFFIXES = {'.md', '.py', '.js', '.mjs'}
-DESCRIPTION = (
-    'Use when the user asks to visualize, "paint", or turn session research/analysis/data into a '
-    'shareable self-contained HTML page, or wants a visual summary of findings. With --sheet, it '
-    'makes one dense image instead, as HTML plus a PNG. With --explainer, it teaches one concept to '
-    'a newcomer, with one Hairline figure and plain words. For a visual the owner picks by eye in '
-    'rounds, use visual-design.')
 # The acceptance grep, with each literal split by a char class so this file does not match it.
 PRIVATE = re.compile(r'W[a]yne|w[a]wen|~/[.]claude|~/[.]config|[.][.]/voice|[.][.]/hairline-create')
 
@@ -46,12 +40,6 @@ def section(body, heading):
     return flat(body.split(f'\n## {heading}\n', 1)[1].split('\n## ', 1)[0])
 
 
-def step(text, n):
-    """The numbered item `n.` of the explainer's order of work, joined onto one line."""
-    work = text.split('## Order of work\n', 1)[1].split('\n## ', 1)[0]
-    return flat(re.search(rf'^{n}\. (.*?)(?=^\d\. |\Z)', work, re.M | re.S).group(1))
-
-
 class PaintPort(unittest.TestCase):
     def setUp(self):
         self.skill = skillkit.read_skill(SKILL_MD)
@@ -61,43 +49,51 @@ class PaintPort(unittest.TestCase):
     def test_command_folded(self):
         meta = self.skill.frontmatter
         self.assertEqual(meta['name'], 'paint')
-        self.assertEqual(meta['description'], DESCRIPTION)
-        self.assertEqual(meta['argument-hint'],
-                         '[topic or focus] [--flavor showcase|minimal|technical] [--sheet | --explainer]')
-        self.assertEqual(meta['allowed-tools'], ['Read', 'Bash', 'Write', 'AskUserQuestion', 'Skill'])
-        body = self.skill.body
-        args = section(body, 'Arguments')
-        for needle in ('Arguments: $ARGUMENTS', 'A topic or focus',
-                       'If it is empty, infer the dominant content.',
-                       '`--flavor showcase|minimal|technical` forces a flavor', '`--sheet` switches',
-                       '`--explainer` to the explainer layout'):
-            self.assertIn(needle, args)
-        # The command's report step closes the body.
-        head, _, last = body.rstrip().rsplit('\n## ', 1)[1].partition('\n')
-        self.assertEqual(head.strip(), 'Report')
-        last = flat(last)
-        for needle in ('filename', 'the PNG for a sheet or an explainer', 'section, panel, or step count',
-                       'flavor'):
-            self.assertIn(needle, last)
+        for intent in ('architecture', 'sequence', 'Hairline', 'Anatomy', 'logo', 'report'):
+            self.assertIn(intent, meta['description'])
+        for flag in ('--flavor', '--sheet', '--explainer', '--explore'):
+            self.assertIn(flag, meta['argument-hint'])
+            self.assertIn(flag, self.skill.body)
+        self.assertIn('Arguments: $ARGUMENTS', section(self.skill.body, 'Arguments'))
+        self.assertEqual(set(meta['allowed-tools']),
+                         {'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'AskUserQuestion', 'Agent', 'Skill'})
         self.assertEqual(git('ls-files', 'import/skills/paint', 'import/commands/monet/paint.md',
                              'import/bin/test-paint-explainer.py'), '')
         for gone in ('import/skills/paint', 'import/commands/monet/paint.md',
                      'import/bin/test-paint-explainer.py', 'commands'):
             self.assertFalse((REPO / gone).exists(), gone)
 
-    def test_voice_and_hairline_by_plugin_path(self):
-        text = self.explainer
-        for ref in (f'`{HAIRLINE}`', f'`{HAIRLINE}/concepts.md`', f'`{HAIRLINE}/rules.md`',
-                    f'`{ROOT}/skills/voice/reference/ste-lite.md`',
-                    f'`python3 {ROOT}/skills/voice/scripts/ste_check.py',
-                    f'`node {ROOT}/skills/paint/scripts/explainer.mjs <page.html> <name>.js`'):
-            self.assertIn(ref, flat(text))
-        for path in docs():
-            self.assertNotIn('../', path.read_text(encoding='utf-8'), path)
-        # Own files resolve against the skill dir.
+    def test_paint_is_the_only_visual_entry(self):
+        self.assertEqual(list(SKILL.rglob('SKILL.md')), [SKILL_MD])
+        for name in ('visual-design', 'hairline-create', 'anatomy', 'visualize'):
+            self.assertFalse((SKILL.parent / name / 'SKILL.md').exists(), name)
+            self.assertNotIn('monet:' + name, self.skill.body)
+        for file in ('diagram/guide.md', 'design/guide.md', 'anatomy/guide.md',
+                     'hairline/guide.md', 'reference/report.md'):
+            with self.subTest(guide=file):
+                self.assertIn(OWN + '/' + file, self.skill.body)
+                self.assertTrue((SKILL / file).is_file())
+
+    def test_report_layouts_stay_reachable(self):
+        report = (SKILL / 'reference/report.md').read_text(encoding='utf-8')
         for name in ('reference/base.md', 'reference/sheet.md', 'reference/explainer.md',
                      'reference/flavors/<flavor>.md', 'scripts/explainer.mjs'):
-            self.assertIn(f'`{OWN}/{name}`', self.text)
+            self.assertIn(OWN + '/' + name, report)
+        for flavor in ('minimal', 'technical', 'showcase'):
+            self.assertTrue((SKILL / 'reference/flavors' / (flavor + '.md')).is_file())
+        for flag in ('--sheet', '--explainer', '--flavor'):
+            self.assertIn(flag, report)
+
+    def test_voice_and_hairline_by_plugin_path(self):
+        text = flat(self.explainer)
+        for ref in (HAIRLINE + '/guide.md', HAIRLINE + '/concepts.md', HAIRLINE + '/rules.md',
+                    ROOT + '/skills/voice/reference/ste-lite.md',
+                    'python3 ' + ROOT + '/skills/voice/scripts/ste_check.py',
+                    OWN + '/scripts/explainer.mjs'):
+            self.assertIn(ref, text)
+        self.assertNotIn('monet:hairline-create', text)
+        for path in docs():
+            self.assertNotIn('../', path.read_text(encoding='utf-8'), path)
         # One line names both tokens next to their values, for files read with a plain Read.
         names = [line for line in self.text.splitlines()
                  if re.search(r'(?<!\{)CLAUDE_PLUGIN_ROOT\b', line) and f'`{ROOT}`' in line
@@ -114,23 +110,10 @@ class PaintPort(unittest.TestCase):
         for path in sorted(SKILL.rglob('*')):
             if path.is_file() and path.suffix in TEXT_SUFFIXES:
                 self.assertNotIn(EM_DASH, path.read_text(encoding='utf-8'), path)
-        tests = (SKILL / 'tests/test_paint_explainer.py').read_text(encoding='utf-8')
-        self.assertIn("PAINT = Path(__file__).resolve().parents[1]", tests)
-        self.assertIn("HAIRLINE = PAINT.parent / 'hairline-create'", tests)
-        self.assertNotIn('.claude/', tests)
 
-    def test_voice_and_hairline_loaded_as_monet_skills(self):
-        body = flat(self.skill.body)
-        self.assertIn('Before writing prose, load it with the Skill tool as `monet:voice`', body)
-        self.assertIn('`--no-ste`', body)
-        for n in (3, 4):
-            self.assertIn('Skill tool as `monet:hairline-create`', step(self.explainer, n), n)
-        # hairline-create's own paths arrive expanded when the Skill tool loads it, so no
-        # line maps them by hand.
-        for path in docs():
-            for n, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
-                self.assertFalse('hairline-create' in line and 'CLAUDE_SKILL_DIR' in line,
-                                 f'{path}:{n}')
+    def test_voice_is_still_a_sibling(self):
+        self.assertIn('Skill tool as `monet:voice`', flat(self.skill.body))
+        self.assertIn('`--no-ste`', self.skill.body)
 
     def test_no_skill_placeholders_left(self):
         for path in sorted(SKILL.rglob('*.md')):

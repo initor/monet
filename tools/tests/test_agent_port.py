@@ -32,9 +32,12 @@ TABLE = (
     ('"one sheet", "sheet this", "one image I can paste"', "`monet:paint` with `--sheet`"),
     ('"explain this to a newcomer", "a picture explainer", "an explainer for the getting-started guide"',
      "`monet:paint` with `--explainer`"),
-    ('"a Hairline figure", "an isometric figure", "an empty-state figure"', "`monet:hairline-create`"),
-    ('"design a logo", "visual design for X", "give me options for the look of X", '
-     '"design an overview page for X", "architecture diagram"', "`monet:visual-design`"),
+    ('"architecture diagram", "map the network topology", "sequence diagram", "draw the request path"',
+     "`monet:paint`"),
+    ('"a Hairline figure", "an isometric figure", "an empty-state figure"', "`monet:paint`"),
+    ('"an Anatomy figure", "a 3D cutaway", "show how the parts of a mechanism move"', "`monet:paint`"),
+    ('"design a logo", "visual design for X", "design an overview page for X"', "`monet:paint`"),
+    ('"give me options for the look of X", "explore design directions"', "`monet:paint` with `--explore`"),
     ('"refresh the roadmap", "regenerate roadmap.html"', "`monet:roadmap`"),
     ('"orchestrate", "run this plan with a fleet", "fleet", "gang"', "`monet:gang`"),
     ('"I\'m at 80% context", "starting a new session", "draft a prompt to pick this up"', "`monet:handoff`"),
@@ -50,7 +53,7 @@ TABLE = (
 )
 
 ROUTED = {"git-changes", "git-draft-commit", "git-draft-pr", "ship", "voice", "distill-voice",
-          "review-code", "pr", "review-local", "paint", "hairline-create", "visual-design", "roadmap",
+          "review-code", "pr", "review-local", "paint", "roadmap",
           "gang", "handoff", "inflight", "teach", "think", "source", "web-operator"}
 
 # Quoted phrases in the dispatch steps that hold I, me, or my, verbatim from the snapshot.
@@ -139,6 +142,14 @@ class AgentPort(unittest.TestCase):
     def test_moved_out_of_import(self):
         self.assertEqual(tracked("import/agents"), set())
         self.assertEqual(tracked("agents/monet.md"), {"agents/monet.md"})
+
+    def test_visual_dispatch(self):
+        visual = step(self.body, 7)
+        self.assertEqual(set(ROUTE.findall(visual)), {"paint"})
+        for cue in ("architecture diagram", "topology", "sequence diagram", "Hairline", "Anatomy",
+                    "--sheet", "--explainer", "--flavor", "--explore", "goal.md"):
+            with self.subTest(cue=cue):
+                self.assertIn(cue, visual)
 
     def test_every_route_has_a_skill(self):
         names = {m.group(1) for m in ROUTE.finditer(self.text)}

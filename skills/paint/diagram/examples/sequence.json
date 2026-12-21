@@ -1,0 +1,19 @@
+{
+  "kind": "sequence",
+  "title": "How the renderer retries a failed write",
+  "nodes": [
+    {"id": "jobs", "label": "Job queue", "role": "Broker"},
+    {"id": "worker", "label": "Renderer", "role": "Worker"},
+    {"id": "archive", "label": "Archive", "role": "Object store"}
+  ],
+  "edges": [
+    {"from": "jobs", "to": "worker", "label": "Deliver job", "kind": "async"},
+    {"from": "worker", "to": "archive", "label": "Write PDF"},
+    {"from": "archive", "to": "worker", "label": "503 Unavailable", "kind": "failure"},
+    {"from": "worker", "to": "jobs", "label": "Requeue job", "kind": "async"},
+    {"from": "jobs", "to": "jobs", "label": "Wait for retry"},
+    {"from": "jobs", "to": "worker", "label": "Redeliver job", "kind": "async"},
+    {"from": "worker", "to": "archive", "label": "Write PDF"},
+    {"from": "archive", "to": "worker", "label": "201 Created", "kind": "response"}
+  ]
+}
