@@ -4,6 +4,8 @@ This file lists the notable changes to monet in each release. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
 ### Changed
 
 - `/monet:paint` replaces the `visual-design` and `hairline-create` commands. It draws architecture, topology, and sequence diagrams directly and makes interactive figures with Hairline or Anatomy. For design rounds, ask for options or use `--explore`. Pass an existing design folder to resume. Reports still support `--sheet`, `--explainer`, and `--flavor`.
