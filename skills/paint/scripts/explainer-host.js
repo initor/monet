@@ -1,6 +1,6 @@
 /*
  * paint explainer host. It mounts one Hairline figure in #figure the way the
- * bench of hairline-create mounts one, and links it to the steps in #steps.
+ * Hairline bench mounts one, and links it to the steps in #steps.
  * Pointing at step N points the figure at its part N. When the figure's
  * read-out says "0N", step N lights up.
  *

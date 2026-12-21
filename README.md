@@ -20,7 +20,7 @@ Run these two commands in Claude Code:
 /plugin install monet@monet
 ```
 
-You need a Claude Code version with plugin support. Some skills need extra tools, and their `SKILL.md` names them (for example, gang: Go, Node, and `gh`).
+You need a Claude Code version with plugin support. Each skill and its guides list any extra tools. For example, gang needs Go, Node, and `gh`. Paint uses Node.js 22 or later for system diagrams. Anatomy figures need Node.js 20.10 or later, with Chrome or Chromium for browser checks.
 
 ## First run
 
@@ -36,11 +36,19 @@ Beyond the loop:
 | --- | --- |
 | Review a teammate's pull request | `/monet:pr <url>` |
 | Turn findings into a page you can share | `/monet:paint` |
+| Show how the services in this repo connect | `/monet:paint draw an architecture diagram` |
+| Compare logo options and refine your pick | `/monet:paint --explore a logo for this app` |
 | Make a draft sound like you | `/monet:voice` |
 | Land a whole plan with a fleet of agents | `/monet:gang plan <spec-dir>` |
 | Run a long research or design job with an outside review panel | `/monet:source kickoff` |
 | Pick the work up in a fresh session | `/monet:handoff` |
 | See what is in flight, with ETAs | `/monet:inflight` |
+
+`/monet:paint` draws architecture, topology, and sequence diagrams directly. For an interactive figure, describe a simple object that reacts to the pointer (Hairline) or a mechanism with moving parts (Anatomy). To compare designs, ask for options or add `--explore`. Resume with `/monet:paint <work-folder>`.
+
+See the same export job as a [static SVG](docs/assets/paint-architecture.svg) and a [screenshot with the renderer selected](docs/assets/paint-interactive.png).
+
+For reports, `--sheet` fits the findings on one image and `--explainer` teaches one concept with a figure and numbered steps. Both give you HTML and a PNG. Use `--flavor` to choose `showcase`, `minimal`, or `technical`.
 
 ## Skills
 
@@ -56,12 +64,11 @@ Type a skill as `/monet:<name>`, or ask in plain words and let Claude pick it. A
 | `/monet:git-changes` | Use when drafting a commit or PR, or asked "what changed?". |
 | `/monet:git-draft-commit` | Use when the user asks to draft a commit message for the current uncommitted changes. |
 | `/monet:git-draft-pr` | Use when the user asks to draft a pull request or write a PR description for the current branch's changes. |
-| `/monet:hairline-create` | Use when someone asks for a new Hairline figure, or runs /monet:hairline-create with an idea. |
 | `/monet:handoff` | Use when the user is running out of context and needs to continue in a fresh session ("I'm at 80% context", "I have to start a new session", "draft me a prompt to pick up this work", "hand this off"). |
 | `/monet:help` | Use when the user asks what monet can do, which /monet commands exist, or how to invoke a monet skill ("monet help", "list monet commands"). |
 | `/monet:inflight` | Use when a coordinator session with agents and PRs running is asked "what's in flight", "show the in-flight table", "where are the ETAs", or "update the in-flight ledger". |
 | `/monet:new-skill` | Use when the user asks to create, scaffold, or add a new monet skill ("new monet skill", "scaffold a skill for X"). |
-| `/monet:paint` | Use when the user asks to visualize, "paint", or turn session research/analysis/data into a shareable self-contained HTML page, or wants a visual summary of findings. |
+| `/monet:paint` | Use when asked to paint or visualize a system, draw an architecture diagram, trace a request, show a sequence, turn findings into a report or chart, or design an HTML page, logo or animation. |
 | `/monet:pr` | Use when a GitHub PR URL is shared and the user asks to review a pull request or do a code review on it before merge: it shows every draft and waits for "post all" by default. |
 | `/monet:review-code` | Use when the user asks to review a Go repository, including Kubernetes code, against official conventions (Effective Go, Go Code Review Comments, K8s best practices). |
 | `/monet:review-local` | Use when the user wants to review uncommitted or branch changes before opening a PR ("review my changes", "check before I push", "pre-PR review"). |
@@ -71,7 +78,6 @@ Type a skill as `/monet:<name>`, or ask in plain words and let Claude pick it. A
 | `/monet:status` | Use when the user wants to inspect what monet can do or how it is wired ("monet status", "which skills does monet have", "show the monet agent config"). |
 | `/monet:teach` | Use when the user wants to deeply understand the work that was just done, or a target they name (a PR, a file or diff, a concept), through an incremental teaching loop: a running understanding checklist, restate-then-fill-gaps, eli5/eli14/intern explanations, and quizzing that doesn't stop until they've demonstrated mastery. |
 | `/monet:think` | Use when the user types /monet:think to make a task more ambitious ("be more ambitious", "think higher, deeper or wider", "an out-of-the-box take on X"). |
-| `/monet:visual-design` | Use when designing something visual that the owner picks by eye, such as a logo or mark, a figure, the look of a page, or an HTML overview like a system architecture page, worked out over rounds of options. |
 | `/monet:voice` | Use when prose will go out under the user's name and must not read as generated (PR descriptions, review replies, commit bodies, design docs, Slack, peer feedback), or when asked whether a draft sounds like the user. |
 | `/monet:web-operator` | Use when the user wants their authenticated Chrome driven to read or operate Slack, Google Docs, dashboards, and other web UIs in dedicated tabs, through Claude-in-Chrome. |
 
@@ -129,4 +135,4 @@ Uninstall keeps your data dir. Your personas stay there until you remove them.
 ## Credits
 
 - `/monet:gang` is inspired by [pstack](https://github.com/cursor/plugins/tree/main/pstack), from Cursor's plugins repo. Gang takes its core method from pstack: the brief is the product, a ledger is keyed by commit SHA, each round gets a fresh agent, and an independent reviewer checks every result.
-- `/monet:hairline-create` is a copy of the skill from [Hairline](https://github.com/lucasmarkes/hairline), under its MIT license. Its `UPSTREAM.md` lists the local changes.
+- `/monet:paint` uses [Hairline](https://github.com/lucasmarkes/hairline) by Lucas Marques and [Anatomy](https://github.com/wheresryan22/anatomy) by Ryan. Both are MIT licensed. See `LICENSE` and `UPSTREAM.md` in `skills/paint/hairline/` and `skills/paint/anatomy/` for the terms, sources, and local changes.

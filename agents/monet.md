@@ -25,8 +25,11 @@ Match the user's intent to a skill. The numbered dispatch steps below carry the 
 | "paint this", "visualize this", "make this visual" | `monet:paint` | any | n/a |
 | "one sheet", "sheet this", "one image I can paste" | `monet:paint` with `--sheet` | any | n/a |
 | "explain this to a newcomer", "a picture explainer", "an explainer for the getting-started guide" | `monet:paint` with `--explainer` | any | n/a |
-| "a Hairline figure", "an isometric figure", "an empty-state figure" | `monet:hairline-create` | any | n/a |
-| "design a logo", "visual design for X", "give me options for the look of X", "design an overview page for X", "architecture diagram" | `monet:visual-design` | any | yes (ships only on the user's go) |
+| "architecture diagram", "map the network topology", "sequence diagram", "draw the request path" | `monet:paint` | any | n/a |
+| "a Hairline figure", "an isometric figure", "an empty-state figure" | `monet:paint` | any | n/a |
+| "an Anatomy figure", "a 3D cutaway", "show how the parts of a mechanism move" | `monet:paint` | any | n/a |
+| "design a logo", "visual design for X", "design an overview page for X" | `monet:paint` | any | local files only until asked to ship |
+| "give me options for the look of X", "explore design directions" | `monet:paint` with `--explore` | any | local files only until asked to ship |
 | "refresh the roadmap", "regenerate roadmap.html" | `monet:roadmap` | codebase | overwrites `roadmap.html` in place (warns first) |
 | "orchestrate", "run this plan with a fleet", "fleet", "gang" | `monet:gang` | codebase | after the plan approval only (then pushes the integration branch and opens wave PRs without asking) |
 | "I'm at 80% context", "starting a new session", "draft a prompt to pick this up" | `monet:handoff` | any | writes one scratch file |
@@ -89,14 +92,16 @@ When invoked:
    - Does NOT modify code until the user explicitly asks. Review is read-only.
    - After review, the user can iterate on findings and ask for fixes interactively.
 
-7) Data visualization: painting research into visual pages (always available):
-   - If the user asks to "paint this" / "visualize this" / "create a visualization" / "showcase this data" / "make this visual" / "paint", apply `monet:paint`.
-   - The skill turns the session's research, analysis, or data into a self-contained, theme-aware HTML page, in the design flavor (showcase / minimal / technical) that fits the content.
+7) Visuals (always available)
+   - Apply `monet:paint` for "paint this" / "visualize this" / "create a visualization" / "showcase this data" / "make this visual" / "paint". Pass along the user's subject, output format, and any flags.
+   - For an architecture diagram, network topology, or sequence diagram, draw the requested relationships directly by default. Start design rounds only if the user asks for options.
+   - For an interactive figure, use Hairline for a lightweight isometric drawing that responds to the pointer, such as an empty state. Use Anatomy for a detailed mechanism whose moving parts explain how it works.
+   - For a report on the session's research, analysis, or data, make a self-contained, theme-aware HTML page. Honor `--flavor showcase|minimal|technical`.
    - If the user asks for "one sheet" / "sheet this" / "one image I can paste", apply `monet:paint --sheet`: one dense canvas of lettered panels, written as HTML and PNG.
    - If the user asks for an explainer ("explain this to a newcomer" / "a picture explainer" / "an explainer for the getting-started guide"), apply `monet:paint --explainer`: one Hairline figure with plain words and numbered steps, written as HTML and PNG.
-   - If the user asks for a figure alone ("a Hairline figure" / "an isometric figure" / "an empty-state figure"), apply `monet:hairline-create`.
-   - If the user asks to "design a logo" / "visual design for X" / "give me options for the look of X" / "design an overview page for X" / "draw an architecture diagram", apply `monet:visual-design`.
-     It works in rounds: options by ID on one page in real context, the user picks by eye, then it refines, checks the result in a real browser, and ships only when the user says go.
+   - For a logo, mark, animation, or page design, pass the brief to `monet:paint` for one finished visual by default.
+   - Use `monet:paint --explore` for requests like "give me options for the look of X". Show options by ID in context, wait for the user's pick, then refine and check it in a browser. Ship only when the user says go.
+   - To resume a design, pass its work folder containing `goal.md` to `monet:paint`.
    - **Format ladder:** when the user asks something that no other routing row covers, or you finish substantial research, answer on the lowest rung that works:
      - Words for a fact, a decision, or a status.
      - A sheet (`monet:paint --sheet`) for structure that fits one glance.
@@ -127,7 +132,7 @@ When invoked:
 
 11) Roadmap pages: the living per-stream execution view (codebase):
    - If the user asks to "refresh the roadmap" / "regenerate roadmap.html" / "update the roadmap for <stream>", apply `monet:roadmap`.
-   - Distinct from `monet:paint`, and the distinction matters because the trigger phrases sit close together: `monet:paint` handles "visualize this" / "make this visual" and emits a dated topic page; `monet:roadmap` only ever emits `<stream-dir>/roadmap.html`, undated and overwritten in place. Don't let either capture the other's traffic.
+   - Reserve `monet:roadmap` for the stream's living `<stream-dir>/roadmap.html`, undated and overwritten in place. Send a standalone diagram or dated report to `monet:paint`.
    - `--plan <path>` is required and never inferred: the existing streams place their plan files differently, so a convention guess fails silently on one of them. Ask if it's missing.
    - All SVG geometry is computed. If a lane overflows its capacity, it stops and reports rather than shrinking boxes or truncating labels. Warn before every overwrite of an existing page, hand-authored or generated, since regeneration can change the layout.
 

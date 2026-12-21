@@ -46,7 +46,7 @@ geometry. A grep of `skills/paint/reference/base.md` and `skills/paint/reference
 for that vocabulary returns nothing. It exists only inside two output artifacts and one memory file.
 That gap is what `/monet:roadmap` fills.
 
-The `paint` skill also conflicts on lifecycle. Its Step 5 names output
+Step 5 of `skills/paint/reference/report.md` names report pages
 `{topic-slug}-{YYYY-MM-DD}.html` and appends `-2`/`-3` on collision. The roadmap pages are
 deliberately undated living documents, overwritten in place. `/monet:roadmap` must override that
 step explicitly.
@@ -221,7 +221,7 @@ dozen deliberate deltas from the flavor defaults, such as `--max-width:960px`,
 ### Output
 
 The output is `<stream-dir>/roadmap.html`, overwritten in place and undated. This explicitly
-overrides paint's Step 5 filename convention.
+overrides the filename convention for `paint` reports.
 
 ### Non-goals
 

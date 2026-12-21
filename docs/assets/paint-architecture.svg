@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" style="--min-width:959px" role="img" aria-labelledby="title" aria-describedby="desc" width="1128" height="332" viewBox="0 0 1128 332">
+<title id="title">How the editor exports a report</title>
+<desc id="desc">architecture. Editor (Browser), Export API (HTTP service), Job queue (Broker), Renderer (Worker), Archive (Object store). “POST /exports” from Editor to Export API (request). “Publish job” from Export API to Job queue (async). “Deliver job” from Job queue to Renderer (async). “Write PDF” from Renderer to Archive (request). “202 Accepted” from Export API to Editor (response). “Requeue on error” from Renderer to Job queue (failure). “Write failed” from Archive to Renderer (failure). “Export ready” from Archive to Export API (async).</desc>
+<style>
+:root {
+  --paper:#fff; --ink:#16243b; --muted:#506079; --line:#a1afbf; --card:#f4f7fb;
+  --request:#1e5cba; --response:#15705b; --async:#7044ae; --failure:#b62739;
+  --mono:ui-monospace,Menlo,Consolas,monospace; --sans:system-ui,sans-serif;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --paper:#111827; --ink:#eff5ff; --muted:#b4c2d7; --line:#60738c; --card:#1e2b41;
+    --request:#8bbcff; --response:#62d5b2; --async:#c2a0ff; --failure:#ff96a4;
+  }
+}
+svg { background:var(--paper); font:14px var(--mono); text-anchor:middle }
+.node rect { fill:var(--card); stroke:var(--line) }
+.name { font:650 16px var(--sans); fill:var(--ink) }
+.note { font:13px var(--mono); fill:var(--muted) }
+.edge-label { paint-order:stroke; stroke:var(--paper); stroke-width:6; stroke-linejoin:round }
+</style>
+<defs><marker id="request" orient="auto" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5"><path d="M0 0 L10 5 L0 10 Z" fill="var(--request)"/></marker><marker id="response" orient="auto" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5"><path d="M0 0 L10 5 L0 10 Z" fill="var(--response)"/></marker><marker id="async" orient="auto" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5"><path d="M0 0 L10 5 L0 10 Z" fill="var(--async)"/></marker><marker id="failure" orient="auto" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="10" refY="5"><path d="M0 0 L10 5 L0 10 Z" fill="var(--failure)"/></marker></defs>
+
+<g class="node" data-node="0" transform="translate(132,136)">
+<rect x="-78" width="156" height="72" rx="10"/>
+<text class="name" y="31">Editor</text>
+<text class="note" y="53">Browser</text></g>
+<g class="node" data-node="1" transform="translate(348,136)">
+<rect x="-78" width="156" height="72" rx="10"/>
+<text class="name" y="31">Export API</text>
+<text class="note" y="53">HTTP service</text></g>
+<g class="node" data-node="2" transform="translate(564,136)">
+<rect x="-78" width="156" height="72" rx="10"/>
+<text class="name" y="31">Job queue</text>
+<text class="note" y="53">Broker</text></g>
+<g class="node" data-node="3" transform="translate(780,136)">
+<rect x="-78" width="156" height="72" rx="10"/>
+<text class="name" y="31">Renderer</text>
+<text class="note" y="53">Worker</text></g>
+<g class="node" data-node="4" transform="translate(996,136)">
+<rect x="-78" width="156" height="72" rx="10"/>
+<text class="name" y="31">Archive</text>
+<text class="note" y="53">Object store</text></g>
+<path class="edge" data-from="0" data-to="1" d="M132 136 V114 Q132 104 142 104 H314 Q324 104 324 114 V134" fill="none" stroke="var(--request)" stroke-width="2" stroke-linecap="round" stroke-dasharray="none" marker-end="url(#request)"/>
+<path class="edge" data-from="1" data-to="2" d="M372 136 V114 Q372 104 382 104 H542 Q552 104 552 114 V134" fill="none" stroke="var(--async)" stroke-width="2" stroke-linecap="round" stroke-dasharray="1 5" marker-end="url(#async)"/>
+<path class="edge" data-from="2" data-to="3" d="M576 136 V114 Q576 104 586 104 H758 Q768 104 768 114 V134" fill="none" stroke="var(--async)" stroke-width="2" stroke-linecap="round" stroke-dasharray="1 5" marker-end="url(#async)"/>
+<path class="edge" data-from="3" data-to="4" d="M792 136 V114 Q792 104 802 104 H974 Q984 104 984 114 V134" fill="none" stroke="var(--request)" stroke-width="2" stroke-linecap="round" stroke-dasharray="none" marker-end="url(#request)"/>
+<path class="edge" data-from="1" data-to="0" d="M348 208 V230 Q348 240 338 240 H142 Q132 240 132 230 V210" fill="none" stroke="var(--response)" stroke-width="2" stroke-linecap="round" stroke-dasharray="8 5" marker-end="url(#response)"/>
+<path class="edge" data-from="3" data-to="2" d="M768 208 V230 Q768 240 758 240 H574 Q564 240 564 230 V210" fill="none" stroke="var(--failure)" stroke-width="2" stroke-linecap="round" stroke-dasharray="9 4 1 4" marker-end="url(#failure)"/>
+<path class="edge" data-from="4" data-to="3" d="M996 208 V230 Q996 240 986 240 H802 Q792 240 792 230 V210" fill="none" stroke="var(--failure)" stroke-width="2" stroke-linecap="round" stroke-dasharray="9 4 1 4" marker-end="url(#failure)"/>
+<path class="edge" data-from="4" data-to="1" d="M1008 136 V58 Q1008 48 998 48 H358 Q348 48 348 58 V134" fill="none" stroke="var(--async)" stroke-width="2" stroke-linecap="round" stroke-dasharray="1 5" marker-end="url(#async)"/>
+<text class="edge-label" data-from="0" data-to="1" x="228" y="93" fill="var(--request)">POST /exports</text>
+<text class="edge-label" data-from="1" data-to="2" x="462" y="93" fill="var(--async)">Publish job</text>
+<text class="edge-label" data-from="2" data-to="3" x="672" y="93" fill="var(--async)">Deliver job</text>
+<text class="edge-label" data-from="3" data-to="4" x="888" y="93" fill="var(--request)">Write PDF</text>
+<text class="edge-label" data-from="1" data-to="0" x="240" y="261" fill="var(--response)">202 Accepted</text>
+<text class="edge-label" data-from="3" data-to="2" x="666" y="261" fill="var(--failure)">Requeue on error</text>
+<text class="edge-label" data-from="4" data-to="3" x="894" y="261" fill="var(--failure)">Write failed</text>
+<text class="edge-label" data-from="4" data-to="1" x="678" y="37" fill="var(--async)">Export ready</text>
+<g transform="translate(372,300)"><path d="M-51 0 h28" stroke="var(--request)" stroke-width="2" stroke-linecap="round" stroke-dasharray="none"/><text class="note" x="17" y="4">request</text></g>
+<g transform="translate(500,300)"><path d="M-51 0 h28" stroke="var(--response)" stroke-width="2" stroke-linecap="round" stroke-dasharray="8 5"/><text class="note" x="17" y="4">response</text></g>
+<g transform="translate(628,300)"><path d="M-51 0 h28" stroke="var(--async)" stroke-width="2" stroke-linecap="round" stroke-dasharray="1 5"/><text class="note" x="17" y="4">async</text></g>
+<g transform="translate(756,300)"><path d="M-51 0 h28" stroke="var(--failure)" stroke-width="2" stroke-linecap="round" stroke-dasharray="9 4 1 4"/><text class="note" x="17" y="4">failure</text></g>
+</svg>

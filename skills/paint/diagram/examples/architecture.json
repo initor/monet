@@ -1,0 +1,21 @@
+{
+  "kind": "architecture",
+  "title": "How the editor exports a report",
+  "nodes": [
+    {"id": "web", "label": "Editor", "role": "Browser"},
+    {"id": "api", "label": "Export API", "role": "HTTP service"},
+    {"id": "jobs", "label": "Job queue", "role": "Broker"},
+    {"id": "worker", "label": "Renderer", "role": "Worker"},
+    {"id": "archive", "label": "Archive", "role": "Object store"}
+  ],
+  "edges": [
+    {"from": "web", "to": "api", "label": "POST /exports"},
+    {"from": "api", "to": "jobs", "label": "Publish job", "kind": "async"},
+    {"from": "jobs", "to": "worker", "label": "Deliver job", "kind": "async"},
+    {"from": "worker", "to": "archive", "label": "Write PDF"},
+    {"from": "api", "to": "web", "label": "202 Accepted", "kind": "response"},
+    {"from": "worker", "to": "jobs", "label": "Requeue on error", "kind": "failure"},
+    {"from": "archive", "to": "worker", "label": "Write failed", "kind": "failure"},
+    {"from": "archive", "to": "api", "label": "Export ready", "kind": "async"}
+  ]
+}
