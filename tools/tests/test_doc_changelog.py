@@ -78,6 +78,13 @@ class Changelog(unittest.TestCase):
         self.assertIn("names the config file that is in force (`.claude/handoff-relay.json`, or the session "
                       "config of a review session)", flat)
 
+    def test_paint_release_names_the_replaced_commands(self):
+        entry = re.search(r"(?ms)^## \[0\.9\.0\] - \d{4}-\d{2}-\d{2}$(.*?)(?=^## |\Z)", read(CHANGELOG))
+        self.assertIsNotNone(entry, "no `## [0.9.0] - YYYY-MM-DD` heading")
+        for name in ("/monet:paint", "visual-design", "hairline-create", "--explore"):
+            with self.subTest(name=name):
+                self.assertIn(f"`{name}`", entry.group(1))
+
     def test_prose_has_no_em_dash_or_semicolon(self):
         prose_is_clean(self, CHANGELOG)
 
